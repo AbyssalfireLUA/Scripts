@@ -237,6 +237,7 @@ local function OnSwordFound(
 )
 local remote = game:GetService("ReplicatedStorage").Paper.Remotes.__remoteevent
 remote:FireServer("Click Pickup", sword.Name)
+task.wait()
 end
 
 local Scanner = {
