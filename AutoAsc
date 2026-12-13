@@ -1,0 +1,2657 @@
+_G.TargetRarity = ""
+_G.TargetQuality = ""
+_G.TargetMold = ""
+_G.TargetClass = ""
+_G.TranscendTarget = ""
+
+_G.OmniscenderSwordValue = ""
+_G.OmniscenderEnchantPower = ""
+_G.OmniscenderMobRewards = ""
+_G.EnchantTime = 3 -- In Seconds
+_G.LevelTime = 3 -- In Seconds
+_G.SwordAscendingOrder = "Lowest" -- Lowest or Highest first
+
+_G.UIScale = 1
+
+_G.RarityEnabled = true
+_G.QualityEnabled = true
+_G.MoldEnabled = true
+_G.ClassEnabled = false
+_G.EnchantEnabled = false
+_G.LevelEnabled = false
+
+_G.ProgressiveMode = true
+_G.AscenderEnabled = true
+_G.TranscendEnabled = true
+_G.OmniscenderEnabled = true
+
+_G.Order = {
+	"Rarity",
+	"Quality",
+	"Mold",
+	"Enchant",
+	"Class",
+	"Level"
+}
+
+_G.PickupSwordTime = 1
+_G.WebhookURL = ""
+
+-- Persistent UI settings (executor file API)
+local HttpService = game:GetService("HttpService")
+local ConfigFolder = "AutoAscender"
+local ConfigFile = ConfigFolder .. "/settings.json"
+local SavedSettings = {}
+
+pcall(function()
+    if isfile and isfile(ConfigFile) then
+        SavedSettings = HttpService:JSONDecode(readfile(ConfigFile))
+    end
+end)
+
+local function LoadSetting(globalName, defaultValue)
+    local value = SavedSettings[globalName]
+    if value ~= nil and type(value) == type(defaultValue) then
+        _G[globalName] = value
+    end
+end
+
+LoadSetting("TargetRarity", _G.TargetRarity)
+LoadSetting("TargetQuality", _G.TargetQuality)
+LoadSetting("TargetMold", _G.TargetMold)
+LoadSetting("TargetClass", _G.TargetClass)
+LoadSetting("TranscendTarget", _G.TranscendTarget)
+LoadSetting("OmniscenderSwordValue", _G.OmniscenderSwordValue)
+LoadSetting("OmniscenderEnchantPower", _G.OmniscenderEnchantPower)
+LoadSetting("OmniscenderMobRewards", _G.OmniscenderMobRewards)
+LoadSetting("EnchantTime", _G.EnchantTime)
+LoadSetting("LevelTime", _G.LevelTime)
+LoadSetting("MinWeather", 9)
+LoadSetting(_G.TranscendEnabled)
+LoadSetting(_G.OmniscenderEnabled)
+LoadSetting(_G.RarityEnabled)
+LoadSetting(_G.QualityEnabled)
+LoadSetting(_G.MoldEnabled)
+LoadSetting( _G.ClassEnabled)
+LoadSetting(_G.EnchantEnabled)
+LoadSetting(_G.LevelEnabled)
+LoadSetting(_G.ProgressiveMode)
+
+local function SaveSettings()
+    local settings = {
+        TargetRarity = _G.TargetRarity,
+        TargetQuality = _G.TargetQuality,
+        TargetMold = _G.TargetMold,
+        TargetClass = _G.TargetClass,
+        TranscendTarget = _G.TranscendTarget,
+        OmniscenderSwordValue = _G.OmniscenderSwordValue,
+        OmniscenderEnchantPower = _G.OmniscenderEnchantPower,
+        OmniscenderMobRewards = _G.OmniscenderMobRewards,
+        EnchantTime = _G.EnchantTime,
+        LevelTime = _G.LevelTime,
+        MinWeather = MinWeather or _G.MinWeather or 9,
+        TranscendEnabled = _G.TranscendEnabled,
+        OmniscenderEnabled = _G.OmniscenderEnabled,
+        RarityEnabled = _G.RarityEnabled,
+        QualityEnabled = _G.QualityEnabled,
+        MoldEnabled = _G.MoldEnabled,
+        ClassEnabled = _G.ClassEnabled,
+        EnchantEnabled = _G.EnchantEnabled,
+        LevelEnabled = _G.LevelEnabled,
+        ProgressiveMode = _G.ProgressiveMode
+    }
+
+    pcall(function()
+        if makefolder and not (isfolder and isfolder(ConfigFolder)) then
+            makefolder(ConfigFolder)
+        end
+        writefile(ConfigFile, HttpService:JSONEncode(settings))
+    end)
+end
+
+
+
+
+
+--/////////////////////////////--
+----------Main Commit------------
+--/////////////////////////////--
+
+
+-- Added Weather Luck Requirements for transcender
+
+
+--V1.3
+
+
+-- Auto Ascend
+local MinWeather = _G.MinWeather or 9
+local RarityTarget = _G.TargetRarity
+local QualityTarget = _G.TargetQuality
+local MoldTarget = _G.TargetMold
+local ClassTarget = _G.TargetClass
+local TranscendTargetShort =
+	(_G.TranscendTarget and _G.TranscendTarget ~= "")
+	and _G.TranscendTarget
+	or "-1"
+local AscendTranscend = _G.TranscendEnabled
+local AscendOmniscender = _G.OmniscenderEnabled
+local OmniTargets = {
+	SwordValue = _G.OmniscenderSwordValue or "",
+	EnchantPower = _G.OmniscenderEnchantPower or "",
+	MobRewards = _G.OmniscenderMobRewards or ""
+}
+local RefreshCounts
+local AscendRarity = _G.RarityEnabled
+local AscendQuality = _G.QualityEnabled
+local AscendMold = _G.MoldEnabled
+local AscendClass = _G.ClassEnabled
+local AscendEnchant = _G.EnchantEnabled
+local AscendLevel = _G.LevelEnabled
+local progressiveMode = _G.ProgressiveMode == true
+local Order = _G.Order or {
+	"Rarity",
+	"Quality",
+	"Mold",
+	"Class",
+	"Enchant",
+	"Level"
+}
+
+local MovementBusy = false
+local GreekAliases = {
+	Alpha = "α",
+	Beta = "β",
+	Delta = "Δ",
+	Sigma = "Σ",
+	Phi = "Φ",
+	Psi = "Ψ",
+	Omega = "Ω",
+}
+local function WithMovementLock(callback)
+	while MovementBusy do
+		task.wait(0.1)
+	end
+
+	MovementBusy = true
+
+	local success, result = pcall(callback)
+
+	MovementBusy = false
+
+	if not success then
+		warn(result)
+		return false
+	end
+
+	return result
+end
+
+local EnchantTierOrder = {
+["<font color='#ffba59'>-</font>"] = 1,
+["<font color='#ffba59'>+</font>"] = 2,
+["<font color='#ffba59'>++</font>"] = 3,
+["<font color='#b8cbdc'>-</font>"] = 4,
+["<font color='#b8cbdc'>+</font>"] = 5,
+["<font color='#b8cbdc'>++</font>"] = 6,
+["<font color='#fff158'>-</font>"] = 7,
+["<font color='#fff158'>+</font>"] = 8,
+["<font color='#fff158'>++</font>"] = 9,
+["<font color='#6067ff'>-</font>"] = 10,
+["<font color='#6067ff'>+</font>"] = 11,
+["<font color='#6067ff'>++</font>"] = 12,
+["<font color='#93ff8b'>-</font>"] = 13,
+["<font color='#93ff8b'>+</font>"] = 14,
+["<font color='#93ff8b'>++</font>"] = 15,
+["<font color='#ff4040'>-</font>"] = 16,
+["<font color='#ff4040'>+</font>"] = 17,
+["<font color='#ff4040'>++</font>"] = 18,
+["<font color='#c640ff'>-</font>"] = 19,
+["<font color='#c640ff'>+</font>"] = 20,
+["<font color='#c640ff'>++</font>"] = 21,
+["<font color='#81fffb'>-</font>"] = 22,
+["<font color='#81fffb'>+</font>"] = 23,
+["<font color='#81fffb'>++</font>"] = 24,
+["<font color='#404040'>-</font>"] = 25,
+["<font color='#404040'>+</font>"] = 26,
+["<font color='#404040'>++</font>"] = 27,
+["<font color='#c0e2ff'>-</font>"] = 28,
+["<font color='#c0e2ff'>+</font>"] = 29,
+["<font color='#c0e2ff'>++</font>"] = 30,
+["<font color='#ffb496'>-</font>"] = 31,
+["<font color='#ffb496'>+</font>"] = 32,
+["<font color='#ffb496'>++</font>"] = 33,
+["<font color='#ff8b8b'>-</font>"] = 34,
+["<font color='#ff8b8b'>+</font>"] = 35,
+["<font color='#ff8b8b'>++</font>"] = 36,
+["<font color='#8b8bff'>-</font>"] = 37,
+["<font color='#8b8bff'>+</font>"] = 38,
+["<font color='#8b8bff'>++</font>"] = 39,
+["<font color='#85ff89'>-</font>"] = 40,
+["<font color='#85ff89'>+</font>"] = 41,
+["<font color='#85ff89'>++</font>"] = 42,
+["<font color='#696969'>-</font>"] = 43,
+["<font color='#696969'>+</font>"] = 44,
+["<font color='#696969'>++</font>"] = 45,
+["<font color='#8dceff'>-</font>"] = 46,
+["<font color='#8dceff'>+</font>"] = 47,
+["<font color='#8dceff'>++</font>"] = 48,
+["<font color='#ffff85'>-</font>"] = 49,
+["<font color='#ffff85'>+</font>"] = 50,
+["<font color='#ffff85'>++</font>"] = 51,
+["<font color='#80ceff'>-</font>"] = 52,
+["<font color='#80ceff'>+</font>"] = 53,
+["<font color='#80ceff'>++</font>"] = 54,
+["<font color='#9095ff'>-</font>"] = 55,
+["<font color='#9095ff'>+</font>"] = 56,
+["<font color='#9095ff'>++</font>"] = 57,
+["<font color='#d797ff'>-</font>"] = 58,
+["<font color='#d797ff'>+</font>"] = 59,
+["<font color='#d797ff'>++</font>"] = 60,
+["<font color='#b2b2b2'>-</font>"] = 61,
+["<font color='#b2b2b2'>+</font>"] = 62,
+["<font color='#b2b2b2'>++</font>"] = 63,
+["<font color='#844f4f'>-</font>"] = 64,
+["<font color='#844f4f'>+</font>"] = 65,
+["<font color='#844f4f'>++</font>"] = 66,
+["<font color='#ff926d'>-</font>"] = 67,
+["<font color='#ff926d'>+</font>"] = 68,
+["<font color='#ff926d'>++</font>"] = 69,
+["<font color='#5c5860'>-</font>"] = 70,
+["<font color='#5c5860'>+</font>"] = 71,
+["<font color='#5c5860'>++</font>"] = 72
+}
+
+local EnchantTierColors = {
+	"#ffba59",
+	"#b8cbdc",
+	"#fff158",
+	"#6067ff",
+	"#93ff8b",
+	"#ff4040",
+	"#c640ff",
+	"#81fffb",
+	"#404040",
+	"#c0e2ff",
+	"#ffb496",
+	"#ff8b8b",
+	"#8b8bff",
+	"#85ff89",
+	"#696969",
+	"#8dceff",
+	"#ffff85",
+	"#80ceff",
+	"#9095ff",
+	"#d797ff",
+	"#b2b2b2",
+	"#844f4f",
+	"#ff926d",
+	"#5c5860",
+}
+
+local function GetEnchantTierRichText(shortText)
+	shortText = tostring(shortText)
+
+	local symbol, tier = shortText:match("^(%+%+)(%d+)$")
+
+	if not symbol then
+		symbol, tier = shortText:match("^(%+)(%d+)$")
+	end
+
+	if not symbol then
+		symbol, tier = shortText:match("^(%-)(%d+)$")
+	end
+
+	if not symbol or not tier then
+		return nil
+	end
+
+	tier = tonumber(tier)
+
+	local color = EnchantTierColors[tier]
+	if not color then
+		return nil
+	end
+
+	return "<font color='" .. color .. "'>" .. symbol .. "</font>"
+end
+
+local EnchantTiers = EnchantTierOrder
+
+local TranscendTarget = GetEnchantTierRichText(TranscendTargetShort)
+local LagPreventionTimeToPickupSwords = _G.PickupSwordTime
+
+-- Services / references
+local Players = game:GetService("Players")
+local Rep = game:GetService("ReplicatedStorage")
+local plr = Players.LocalPlayer
+local PlayerGui = plr:WaitForChild("PlayerGui")
+local LastAscendChatData = nil
+local LastAscendDataByType = {}
+local WebhookMessages = {}
+local WebhookSwordData = {}
+local PlrStats = Rep.Stats:WaitForChild(plr.Name)
+local Paper = Rep:WaitForChild("Paper")
+local Remotes = Paper:WaitForChild("Remotes")
+local RemoteFunction = Remotes:WaitForChild("__remotefunction")
+local RemoteEvent = Remotes:WaitForChild("__remoteevent")
+local SwordsFolder = workspace:WaitForChild("Swords")
+local HttpService = game:GetService("HttpService")
+local RarityModule = require(Rep.Tables.Rarity)
+local QualityModule = require(Rep.Tables.Quality)
+local MoldModule = require(Rep.Tables.Mold)
+local ClassModule = require(Rep.Tables.Class)
+local OmniscenderModule = require(Rep.Modules.Shared.Omniscender)
+local SwordAscendingOrder = _G.SwordAscendingOrder or "Lowest"
+local UIScale = _G.UIScale or 1
+
+local CompletedTimedAscends = {
+	Enchant = {},
+	Level = {}
+}
+
+local AscendNotificationQueue = {
+	Rarity = {},
+	Quality = {},
+	Mold = {}
+}
+
+local function CleanRichText(text)
+	return text:gsub("<.->", "")
+end
+
+local function AddCommas(n)
+	local left, num, right = tostring(n):match('^([^%d]*%d)(%d*)(.-)$')
+	return left .. (num:reverse():gsub('(%d%d%d)', '%1,'):reverse()) .. right
+end
+local NotificationsHolder = plr.PlayerGui
+	:WaitForChild("Notifications")
+	:WaitForChild("Holder")
+
+local function ReadAscendNotification(rawText)
+	local cleanText = CleanRichText(rawText)
+	local rng = cleanText:match("%((.-)%)")
+	if rng then
+		local number, suffix = rng:match("1/([%d,%.]+)(%a*)")
+
+		if number then
+			local cleanedNumber = number:gsub(",", "")
+			number = tonumber(cleanedNumber)
+
+			if number then
+
+				-- Keep decimal precision for suffix values like M/B/T
+				if suffix and suffix ~= "" then
+					rng = string.format("1/%.2f%s", number, suffix)
+
+				-- Normal comma formatting for regular numbers
+				else
+					rng = "1/" .. AddCommas(math.floor(number + 0.5))
+				end
+			end
+		end
+	end
+
+	local value, upgradeType
+
+	local patterns = {
+		{ pattern = "You have ascended your sword to%s+([%w%s%+%-]+)%s+Rarity", type = "Rarity" },
+		{ pattern = "You have ascended your sword to%s+([%w%s%+%-]+)%s+Quality", type = "Quality" },
+		{ pattern = "You have ascended your sword to%s+([%w%s%+%-]+)%s+Mold", type = "Mold" },
+
+		{ pattern = "You have gotten an%s+([%w%s%+%-]+)%s+Rarity", type = "Rarity" },
+		{ pattern = "You have gotten an%s+([%w%s%+%-]+)%s+Quality", type = "Quality" },
+		{ pattern = "You have gotten an%s+([%w%s%+%-]+)%s+Mold", type = "Mold" },
+	}
+
+	for _, data in ipairs(patterns) do
+		value = cleanText:match(data.pattern)
+
+		if value then
+			upgradeType = data.type
+			break
+		end
+	end
+
+	if value and upgradeType and rng then
+	table.insert(AscendNotificationQueue[upgradeType], {
+		Type = upgradeType,
+		Value = value,
+		RNG = rng,
+		Time = tick()
+	})
+
+		print("Stored notification ascend:", upgradeType, value, rng)
+	else
+		warn("Failed to parse ascend notification:", cleanText)
+	end
+end
+
+NotificationsHolder.ChildAdded:Connect(function(notification)
+	print("Notification child added:", notification.Name, notification.ClassName)
+
+	task.wait(0.5)
+
+	local textLabel = notification:FindFirstChild("Label", true)
+
+	if not textLabel then
+		warn("No TextLabel found inside:", notification.Name)
+		return
+	end
+
+	print("Notification text:", textLabel.Text)
+
+	if textLabel:IsA("TextLabel") then
+		ReadAscendNotification(textLabel.Text)
+	end
+end)
+
+local function GetTimedAscendSwordsLeft(mode)
+	local left = 0
+	for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
+		if not CompletedTimedAscends[mode][sword.Name] then
+			left += 1
+		end
+	end
+	return left
+end
+
+local ButtonSizeMultiplier = 1
+if AscendRarity == true then
+    ButtonSizeMultiplier = ButtonSizeMultiplier + 1
+end
+if AscendQuality == true then
+    ButtonSizeMultiplier = ButtonSizeMultiplier + 1
+end
+if AscendMold == true then
+    ButtonSizeMultiplier = ButtonSizeMultiplier + 1
+end
+if AscendClass == true then
+    ButtonSizeMultiplier = ButtonSizeMultiplier + 1
+end
+if AscendEnchant == true then
+    ButtonSizeMultiplier = ButtonSizeMultiplier + 1
+end
+if AscendLevel == true then
+    ButtonSizeMultiplier = ButtonSizeMultiplier + 1
+end
+
+local enabled = _G.AscenderEnabled
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "ControllerUI"
+gui.ResetOnSpawn = false
+gui.Parent = plr:WaitForChild("PlayerGui")
+
+-- Sword Scanner colour palette
+local Theme = {
+    Background = Color3.fromRGB(23, 24, 33),
+    Header = Color3.fromRGB(30, 31, 43),
+    Panel = Color3.fromRGB(39, 41, 56),
+    Input = Color3.fromRGB(27, 29, 41),
+    Card = Color3.fromRGB(45, 47, 63),
+    Text = Color3.fromRGB(240, 241, 248),
+    Secondary = Color3.fromRGB(165, 168, 185),
+    Muted = Color3.fromRGB(125, 130, 150),
+    Blue = Color3.fromRGB(73, 139, 220),
+    Green = Color3.fromRGB(49, 143, 91),
+    GreenLight = Color3.fromRGB(95, 213, 145),
+    Red = Color3.fromRGB(155, 65, 76),
+    Off = Color3.fromRGB(45, 47, 63),
+    Border = Color3.fromRGB(62, 65, 83)
+}
+
+local function AddCorner(object, radius)
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, radius or 8)
+    corner.Parent = object
+    return corner
+end
+
+local function AddStroke(object, color, transparency, thickness)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = color or Theme.Border
+    stroke.Transparency = transparency or 0
+    stroke.Thickness = thickness or 1
+    stroke.Parent = object
+    return stroke
+end
+
+local frame = Instance.new("Frame")
+frame.Name = "MainPanel"
+frame.Size = UDim2.new(0, 420*UIScale, 0, 842*UIScale)
+frame.Position = UDim2.new(1, -440*UIScale, 0.5, -333*UIScale)
+frame.BackgroundColor3 = Theme.Background
+frame.BorderSizePixel = 0
+frame.ClipsDescendants = false
+frame.Parent = gui
+AddCorner(frame, 13)
+AddStroke(frame, Theme.Border, 0.05, 1.2)
+
+
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 50*UIScale)
+header.BackgroundColor3 = Theme.Header
+header.BorderSizePixel = 0
+header.Parent = frame
+AddCorner(header, 13)
+
+local headerCover = Instance.new("Frame")
+headerCover.Size = UDim2.new(1, 0, 0, 14*UIScale)
+headerCover.Position = UDim2.new(0, 0, 1, -14*UIScale)
+headerCover.BackgroundColor3 = Theme.Header
+headerCover.BorderSizePixel = 0
+headerCover.Parent = header
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -110*UIScale, 0, 27*UIScale)
+title.Position = UDim2.new(0, 18*UIScale, 0, 5*UIScale)
+title.BackgroundTransparency = 1
+title.Text = "AUTO ASCENDER"
+title.TextColor3 = Theme.Text
+title.Font = Enum.Font.GothamBold
+title.TextSize = 18*UIScale
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = header
+
+local subtitle = Instance.new("TextLabel")
+subtitle.Size = UDim2.new(1, -110*UIScale, 0, 15*UIScale)
+subtitle.Position = UDim2.new(0, 19*UIScale, 0, 30*UIScale)
+subtitle.BackgroundTransparency = 1
+subtitle.Text = "SWORD AUTOMATION / CONTROL PANEL"
+subtitle.TextColor3 = Theme.Muted
+subtitle.Font = Enum.Font.Gotham
+subtitle.TextSize = 9*UIScale
+subtitle.TextXAlignment = Enum.TextXAlignment.Left
+subtitle.Parent = header
+
+local AllSuggestionButtons = {}
+
+local minimizedButton = Instance.new("TextButton")
+minimizedButton.Size = UDim2.new(0, 46*UIScale, 0, 46*UIScale)
+minimizedButton.Position = UDim2.new(1, -50*UIScale, 0.8, -21*UIScale)
+minimizedButton.BackgroundColor3 = Theme.Header
+minimizedButton.BorderSizePixel = 0
+AddCorner(minimizedButton, 12)
+AddStroke(minimizedButton, Theme.Border, 0.05, 1)
+minimizedButton.TextColor3 = Color3.fromRGB(255,255,255)
+minimizedButton.Font = Enum.Font.GothamBold
+minimizedButton.TextSize = 18*UIScale
+minimizedButton.Text = "ASC"
+minimizedButton.Visible = false
+minimizedButton.Parent = gui
+
+local minimizeButton = Instance.new("TextButton")
+minimizeButton.Size = UDim2.new(0, 30*UIScale, 0, 30*UIScale)
+minimizeButton.Position = UDim2.new(1, -74*UIScale, 0, 10*UIScale)
+minimizeButton.BackgroundColor3 = Theme.Panel
+minimizeButton.BorderSizePixel = 0
+AddCorner(minimizeButton, 8)
+AddStroke(minimizeButton, Theme.Border, 0.15, 1)
+minimizeButton.TextColor3 = Color3.fromRGB(255,255,255)
+minimizeButton.Font = Enum.Font.GothamBold
+minimizeButton.TextSize = 18*UIScale
+minimizeButton.Text = "-"
+minimizeButton.Parent = frame
+
+local closeButton = Instance.new("TextButton")
+closeButton.Size = UDim2.new(0, 30*UIScale, 0, 30*UIScale)
+closeButton.Position = UDim2.new(1, -40*UIScale, 0, 10*UIScale)
+closeButton.BackgroundColor3 = Theme.Red
+closeButton.BorderSizePixel = 0
+AddCorner(closeButton, 8)
+closeButton.TextColor3 = Color3.fromRGB(255,255,255)
+closeButton.Font = Enum.Font.GothamBold
+closeButton.TextSize = 18*UIScale
+closeButton.Text = "X"
+closeButton.Parent = frame
+
+
+
+local function AddSectionLabel(text, y)
+    local accent = Instance.new("Frame")
+    accent.Size = UDim2.new(0, 3*UIScale, 0, 12*UIScale)
+    accent.Position = UDim2.new(0, 16*UIScale, 0, (y + 3)*UIScale)
+    accent.BackgroundColor3 = Theme.Blue
+    accent.BorderSizePixel = 0
+    accent.Parent = frame
+    AddCorner(accent, 2)
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -42*UIScale, 0, 18*UIScale)
+    label.Position = UDim2.new(0, 26*UIScale, 0, y*UIScale)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = Theme.Text
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 12*UIScale
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = frame
+
+    local line = Instance.new("Frame")
+    line.Size = UDim2.new(1, -32*UIScale, 0, 1*UIScale)
+    line.Position = UDim2.new(0, 16*UIScale, 0, (y + 21)*UIScale)
+    line.BackgroundColor3 = Theme.Border
+    line.BackgroundTransparency = 0.35
+    line.BorderSizePixel = 0
+    line.Parent = frame
+    return label
+end
+
+local function HideAllSuggestions()
+    for _, btn in ipairs(AllSuggestionButtons) do
+        btn.Visible = false
+    end
+end
+
+local function MinimizeUI()
+    HideAllSuggestions()
+    frame.Visible = false
+    minimizedButton.Visible = true
+end
+
+local function RestoreUI()
+    minimizedButton.Visible = false
+    frame.Visible = true
+end
+
+minimizeButton.MouseButton1Click:Connect(MinimizeUI)
+minimizedButton.MouseButton1Click:Connect(RestoreUI)
+
+closeButton.MouseButton1Click:Connect(function()
+    enabled = false
+    gui:Destroy()
+end)
+
+local function GetMatches(input, options, limit)
+    local matches = {}
+    if not input or input == "" or not options then
+        return matches
+    end
+
+    input = input:lower()
+    for _, name in ipairs(options) do
+        if name:lower():sub(1, #input) == input then
+            table.insert(matches, name)
+            if #matches >= (limit or 4) then
+                break
+            end
+        end
+    end
+    return matches
+end
+
+local function GetNamesFromModule(module)
+    local names = {}
+    for _, data in pairs(module) do
+        if data.Name then
+            table.insert(names, data.Name)
+        end
+    end
+    table.sort(names, function(a, b)
+        return a:lower() < b:lower()
+    end)
+    return names
+end
+
+local RarityIndex = {}
+for index, data in pairs(RarityModule) do
+    RarityIndex[data.Name] = index
+end
+
+local QualityIndex = {}
+for index, data in pairs(QualityModule) do
+    QualityIndex[data.Name] = index
+end
+
+local MoldIndex = {}
+for index, data in pairs(MoldModule) do
+    MoldIndex[data.Name] = index
+end
+
+local ClassIndex = {}
+for index, data in pairs(ClassModule) do
+    ClassIndex[data.Name] = index
+end
+
+local RarityTargetNumber = RarityIndex[RarityTarget]
+local QualityTargetNumber = QualityIndex[QualityTarget]
+local MoldTargetNumber = MoldIndex[MoldTarget]
+local ClassTargetNumber = ClassIndex[ClassTarget]
+
+local TargetOptions = {
+    Rarity = GetNamesFromModule(RarityModule),
+    Quality = GetNamesFromModule(QualityModule),
+    Mold = GetNamesFromModule(MoldModule),
+    Class = GetNamesFromModule(ClassModule)
+}
+
+local OmniTierOptions = {}
+local OmniTierIndex = {}
+for tier = 1, 6 do
+    local tierName = OmniscenderModule.TierData(tier).Name
+    OmniTierOptions[#OmniTierOptions + 1] = tierName
+    OmniTierIndex[string.lower(tierName)] = tier
+end
+-- Accept the familiar tier names even if the game's Mold table formats them differently.
+for tier, tierName in ipairs({"Bronze", "Silver", "Gold", "Sapphire", "Emerald", "Ruby"}) do
+    OmniTierIndex[string.lower(tierName)] = tier
+end
+
+local function ParseOmniTarget(text)
+    return OmniTierIndex[string.lower((tostring(text or "")):gsub("^%s+", ""):gsub("%s+$", ""))]
+end
+
+-- Limit requested targets to the highest Omniscender tier this sword's
+-- Quality attribute can actually unlock. A capped target counts as complete.
+local function GetQualityCappedOmniTarget(model, requestedTier)
+    if not model or not requestedTier then return nil end
+    local quality = model:GetAttribute("Quality")
+    if typeof(quality) ~= "number" then return 0 end
+
+    local qualityMaxTier = 0
+    for tier = 1, OmniscenderModule.MAX_TIER do
+        if quality >= OmniscenderModule.QualityReq(tier) then
+            qualityMaxTier = tier
+        else
+            break
+        end
+    end
+
+    return math.min(requestedTier, qualityMaxTier)
+end
+
+for _, prefix in ipairs({"Alpha", "Beta", "Delta", "Sigma", "Phi", "Psi", "Omega"}) do
+    for _, suffix in ipairs({"-", "", "+", "++"}) do
+        table.insert(TargetOptions.Quality, prefix .. suffix)
+    end
+end
+
+local function MakeCard(x, y, width, height)
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(0, width*UIScale, 0, height*UIScale)
+    card.Position = UDim2.new(0, x*UIScale, 0, y*UIScale)
+    card.BackgroundColor3 = Theme.Panel
+    card.BorderSizePixel = 0
+    card.Parent = frame
+    AddCorner(card, 10)
+    AddStroke(card, Theme.Border, 0.02, 1.1)
+    return card
+end
+
+local function MakeNumberBox(labelText, defaultText, x, y, callback, width)
+    width = width or 188
+    local card = MakeCard(x, y, width, 58)
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -20*UIScale, 0, 17*UIScale)
+    label.Position = UDim2.new(0, 10*UIScale, 0, 6*UIScale)
+    label.BackgroundTransparency = 1
+    label.Text = labelText
+    label.TextColor3 = Theme.Secondary
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 11*UIScale
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = card
+
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(1, -20*UIScale, 0, 27*UIScale)
+    box.Position = UDim2.new(0, 10*UIScale, 0, 25*UIScale)
+    box.BackgroundColor3 = Theme.Input
+    box.BorderSizePixel = 0
+    box.Text = tostring(defaultText or "")
+    box.PlaceholderText = labelText
+    box.TextColor3 = Theme.Text
+    box.PlaceholderColor3 = Theme.Muted
+    box.Font = Enum.Font.GothamMedium
+    box.TextSize = 12*UIScale
+    box.ClearTextOnFocus = false
+    box.Parent = card
+    AddCorner(box, 6)
+    AddStroke(box, Theme.Border, 0.05, 1)
+
+    box.FocusLost:Connect(function()
+        local num = tonumber(box.Text)
+        if num then
+            callback(num)
+            box.Text = tostring(num)
+            SaveSettings()
+        else
+            box.Text = tostring(defaultText or "")
+        end
+    end)
+    return box
+end
+
+local function MakeTextBox(labelText, defaultText, x, y, width, options, callback)
+    local card = MakeCard(x, y, width, 60)
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -20*UIScale, 0, 17*UIScale)
+    label.Position = UDim2.new(0, 10*UIScale, 0, 6*UIScale)
+    label.BackgroundTransparency = 1
+    label.Text = labelText
+    label.TextColor3 = Theme.Secondary
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 11*UIScale
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = card
+
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(1, -20*UIScale, 0, 28*UIScale)
+    box.Position = UDim2.new(0, 10*UIScale, 0, 27*UIScale)
+    box.BackgroundColor3 = Theme.Input
+    box.BorderSizePixel = 0
+    box.Text = defaultText or ""
+    box.PlaceholderText = "Enter " .. labelText:lower() .. "..."
+    box.TextColor3 = Theme.Text
+    box.PlaceholderColor3 = Theme.Muted
+    box.Font = Enum.Font.GothamMedium
+    box.TextSize = 12*UIScale
+    box.ClearTextOnFocus = false
+    box.Parent = card
+    AddCorner(box, 6)
+    AddStroke(box, Theme.Border, 0.05, 1)
+
+    local suggestionButtons = {}
+    for i = 1, 4 do
+        local suggestion = Instance.new("TextButton")
+        suggestion.Size = UDim2.new(1, -20*UIScale, 0, 27*UIScale)
+        suggestion.Position = UDim2.new(0, 10*UIScale, 0, (63 + ((i - 1) * 28))*UIScale)
+        suggestion.BackgroundColor3 = Theme.Panel
+        suggestion.BorderSizePixel = 0
+        suggestion.TextColor3 = Theme.Text
+        suggestion.Font = Enum.Font.GothamMedium
+        suggestion.TextSize = 11*UIScale
+        suggestion.Text = ""
+        suggestion.Visible = false
+        suggestion.ZIndex = 20
+        suggestion.Parent = card
+        AddCorner(suggestion, 6)
+        AddStroke(suggestion, Theme.Border, 0.05, 1)
+
+        suggestion.MouseButton1Click:Connect(function()
+            box.Text = suggestion.Text
+            HideAllSuggestions()
+            callback(box.Text, box)
+        end)
+
+        table.insert(suggestionButtons, suggestion)
+        table.insert(AllSuggestionButtons, suggestion)
+    end
+
+    local function updateSuggestion()
+        local matches = GetMatches(box.Text, options, 4)
+        for i, button in ipairs(suggestionButtons) do
+            if matches[i] and matches[i] ~= box.Text and box.Text ~= "" then
+                button.Text = matches[i]
+                button.Visible = true
+            else
+                button.Visible = false
+            end
+        end
+    end
+
+    box.Focused:Connect(function()
+        HideAllSuggestions()
+        updateSuggestion()
+    end)
+    box:GetPropertyChangedSignal("Text"):Connect(updateSuggestion)
+    box.FocusLost:Connect(function()
+        task.wait(0.15)
+        HideAllSuggestions()
+        callback(box.Text, box)
+        SaveSettings()
+    end)
+
+    return box
+end
+
+local ToggleButtons = {}
+
+local function MakeToggle(labelText, defaultValue, x, y, callback, width)
+    width = width or 188
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.new(0, width*UIScale, 0, 36*UIScale)
+    button.Position = UDim2.new(0, x*UIScale, 0, y*UIScale)
+    button.BorderSizePixel = 0
+    button.BackgroundColor3 = Theme.Off
+    button.TextColor3 = Theme.Text
+    button.Font = Enum.Font.GothamBold
+    button.TextSize = 12*UIScale
+    button.TextXAlignment = Enum.TextXAlignment.Center
+    button.Parent = frame
+    AddCorner(button, 9)
+    AddStroke(button, Theme.Border, 0.05, 1)
+
+    local value = defaultValue
+    local lastExtraText = ""
+
+    local function refresh(extraText)
+        if extraText ~= nil then
+            lastExtraText = extraText
+        end
+        button.Text = labelText .. ": " .. (value and "ON" or "OFF") .. lastExtraText
+        button.BackgroundColor3 = value and Theme.Green or Theme.Off
+    end
+
+    ToggleButtons[labelText] = {
+        Button = button,
+        GetValue = function() return value end,
+        Refresh = refresh
+    }
+
+    button.MouseButton1Click:Connect(function()
+        value = not value
+        callback(value)
+        refresh()
+        SaveSettings()
+    end)
+
+    refresh()
+    return button
+end
+
+AddSectionLabel("TARGET REQUIREMENTS", 58)
+
+local RarityTargetBox = MakeTextBox("Rarity", RarityTarget, 16, 82, 188, TargetOptions.Rarity, function(text)
+    RarityTarget = text
+    _G.TargetRarity = text
+    RarityTargetNumber = RarityIndex[text]
+    task.defer(RefreshCounts)
+end)
+
+local QualityTargetBox = MakeTextBox("Quality", QualityTarget, 216, 82, 188, TargetOptions.Quality, function(text)
+    local cleanText = text
+    for name, symbol in pairs(GreekAliases) do
+        cleanText = cleanText:gsub("^"..name, symbol)
+    end
+    QualityTarget = cleanText
+    _G.TargetQuality = cleanText
+    QualityTargetNumber = QualityIndex[cleanText]
+    task.defer(RefreshCounts)
+end)
+
+local MoldTargetBox = MakeTextBox("Mold", MoldTarget, 16, 148, 188, TargetOptions.Mold, function(text)
+    MoldTarget = text
+    _G.TargetMold = text
+    MoldTargetNumber = MoldIndex[text]
+    task.defer(RefreshCounts)
+end)
+
+local ClassTargetBox = MakeTextBox("Class", ClassTarget, 216, 148, 188, TargetOptions.Class, function(text)
+    ClassTarget = text
+    _G.TargetClass = text
+    ClassTargetNumber = ClassIndex[text]
+    task.defer(RefreshCounts)
+end)
+
+AddSectionLabel("ASCENSION SETTINGS", 220)
+
+MakeNumberBox("Enchant Time", _G.EnchantTime, 16, 244, function(v)
+    _G.EnchantTime = v
+end, 188)
+
+MakeNumberBox("Level Time", _G.LevelTime, 216, 244, function(v)
+    _G.LevelTime = v
+end, 188)
+
+AddSectionLabel("ENABLED CHECKS", 316)
+
+MakeToggle("Rarity", AscendRarity, 16, 342, function(v) AscendRarity = v end)
+MakeToggle("Quality", AscendQuality, 216, 342, function(v) AscendQuality = v end)
+MakeToggle("Mold", AscendMold, 16, 384, function(v) AscendMold = v end)
+MakeToggle("Class", AscendClass, 216, 384, function(v) AscendClass = v end)
+MakeToggle("Enchant", AscendEnchant, 16, 426, function(v) AscendEnchant = v end)
+MakeToggle("Level", AscendLevel, 216, 426, function(v) AscendLevel = v end)
+
+AddSectionLabel("WEATHER & TRANSCEND", 474)
+
+MakeNumberBox("Min Weather x", MinWeather, 16, 498, function(v)
+    MinWeather = tonumber(v)
+    _G.MinWeather = MinWeather
+end, 188)
+
+MakeTextBox("Transcend", TranscendTargetShort, 216, 498, 188, nil, function(text, box)
+    local richTarget = GetEnchantTierRichText(text)
+    if richTarget then
+        TranscendTargetShort = text
+        TranscendTarget = richTarget
+        _G.TranscendTarget = text
+        box.Text = text
+        task.defer(RefreshCounts)
+    else
+        box.Text = TranscendTargetShort
+    end
+end)
+
+-- Transcender has its own independent master toggle.
+local transcenderButton = MakeToggle("Transcender", AscendTranscend, 16, 728, function(v)
+    AscendTranscend = v
+    _G.TranscendEnabled = v
+end, 388)
+transcenderButton.Size = UDim2.new(0, 388*UIScale, 0, 42*UIScale)
+
+AddSectionLabel("OMNISCENDER TARGETS", 570)
+
+MakeTextBox("Sword Value", OmniTargets.SwordValue, 16, 594, 120, OmniTierOptions, function(text, box)
+    local tier = ParseOmniTarget(text)
+    if tier then
+        OmniTargets.SwordValue = OmniTierOptions[tier]
+        _G.OmniscenderSwordValue = OmniTargets.SwordValue
+        box.Text = OmniTargets.SwordValue
+    elseif text == "" then
+        OmniTargets.SwordValue = ""
+        _G.OmniscenderSwordValue = ""
+    else
+        box.Text = OmniTargets.SwordValue
+    end
+    task.defer(RefreshCounts)
+end)
+
+MakeTextBox("Enchant Power", OmniTargets.EnchantPower, 150, 594, 120, OmniTierOptions, function(text, box)
+    local tier = ParseOmniTarget(text)
+    if tier then
+        OmniTargets.EnchantPower = OmniTierOptions[tier]
+        _G.OmniscenderEnchantPower = OmniTargets.EnchantPower
+        box.Text = OmniTargets.EnchantPower
+    elseif text == "" then
+        OmniTargets.EnchantPower = ""
+        _G.OmniscenderEnchantPower = ""
+    else
+        box.Text = OmniTargets.EnchantPower
+    end
+    task.defer(RefreshCounts)
+end)
+
+MakeTextBox("Mob Rewards", OmniTargets.MobRewards, 284, 594, 120, OmniTierOptions, function(text, box)
+    local tier = ParseOmniTarget(text)
+    if tier then
+        OmniTargets.MobRewards = OmniTierOptions[tier]
+        _G.OmniscenderMobRewards = OmniTargets.MobRewards
+        box.Text = OmniTargets.MobRewards
+    elseif text == "" then
+        OmniTargets.MobRewards = ""
+        _G.OmniscenderMobRewards = ""
+    else
+        box.Text = OmniTargets.MobRewards
+    end
+    task.defer(RefreshCounts)
+end)
+
+local omniscenderButton = MakeToggle("Omniscender", AscendOmniscender, 16, 676, function(v)
+    AscendOmniscender = v
+    _G.OmniscenderEnabled = v
+end, 388)
+omniscenderButton.Size = UDim2.new(0, 388*UIScale, 0, 42*UIScale)
+
+local startButton = Instance.new("TextButton")
+startButton.Size = UDim2.new(0, 188*UIScale, 0, 42*UIScale)
+startButton.Position = UDim2.new(0, 16*UIScale, 0, 780*UIScale)
+startButton.BackgroundColor3 = enabled and Theme.Green or Theme.Off
+startButton.BorderSizePixel = 0
+AddCorner(startButton, 9)
+AddStroke(startButton, Theme.Border, 0.12, 1)
+startButton.TextColor3 = Theme.Text
+startButton.Font = Enum.Font.GothamBold
+startButton.TextSize = 13*UIScale
+startButton.Text = enabled and "ASCENDER: ON" or "ASCENDER: OFF"
+startButton.Parent = frame
+
+startButton.MouseButton1Click:Connect(function()
+    enabled = not enabled
+    _G.AscenderEnabled = enabled
+    startButton.Text = enabled and "ASCENDER: ON" or "ASCENDER: OFF"
+    startButton.BackgroundColor3 = enabled and Theme.Green or Theme.Off
+
+    if not enabled then
+        -- Clear the active machine mode immediately; the running task will
+        -- observe enabled=false and safely return the sword to the Bank.
+        pcall(function()
+            RemoteEvent:FireServer("Set Ascender Mode", "")
+        end)
+    end
+end)
+
+local progressiveButton = Instance.new("TextButton")
+progressiveButton.Size = UDim2.new(0, 188*UIScale, 0, 42*UIScale)
+progressiveButton.Position = UDim2.new(0, 216*UIScale, 0, 780*UIScale)
+progressiveButton.BackgroundColor3 = progressiveMode and Theme.Green or Theme.Off
+progressiveButton.BorderSizePixel = 0
+AddCorner(progressiveButton, 9)
+AddStroke(progressiveButton, Theme.Border, 0.12, 1)
+progressiveButton.TextColor3 = Theme.Text
+progressiveButton.Font = Enum.Font.GothamBold
+progressiveButton.TextSize = 12*UIScale
+progressiveButton.Text = progressiveMode and "PROGRESSIVE: ON" or "PROGRESSIVE: OFF"
+progressiveButton.Parent = frame
+
+progressiveButton.MouseButton1Click:Connect(function()
+    progressiveMode = not progressiveMode
+    _G.ProgressiveMode = progressiveMode
+    progressiveButton.Text = progressiveMode and "PROGRESSIVE: ON" or "PROGRESSIVE: OFF"
+    progressiveButton.BackgroundColor3 = progressiveMode and Theme.Green or Theme.Off
+    SaveSettings()
+end)
+
+local UserInputService = game:GetService("UserInputService")
+
+local dragging = false
+local dragStart
+local startPos
+
+frame.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = true
+		dragStart = input.Position
+		startPos = frame.Position
+	end
+end)
+
+frame.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = false
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+		local delta = input.Position - dragStart
+		frame.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+
+
+-- Functions
+local function GetPlainSwordInfoText(text)
+	return tostring(text or "")
+		:gsub("<[^>]->", "")
+		:gsub("&nbsp;", " ")
+		:gsub("%s+", " ")
+end
+
+local function FindNamedStatIndex(text, indexTable)
+	local plainText = GetPlainSwordInfoText(text)
+	local matchedName = nil
+	local matchedIndex = nil
+
+	-- Prefer the longest match so names such as "Exotic++" aren't
+	-- accidentally read as the shorter "Exotic+".
+	for name, value in pairs(indexTable) do
+		if name ~= "" and plainText:find(name, 1, true) then
+			if not matchedName or #name > #matchedName then
+				matchedName = name
+				matchedIndex = value
+			end
+		end
+	end
+
+	return matchedIndex
+end
+
+local function getSwordRarityFromText(text)
+	return FindNamedStatIndex(text, RarityIndex)
+end
+
+local function getSwordQualityFromText(text)
+	return FindNamedStatIndex(text, QualityIndex)
+end
+
+local function TP(location)
+	RemoteFunction:InvokeServer("Teleport In Base", location)
+	task.wait(0.25)
+end
+
+local function ChangeAscenderMode(mode, pickup)
+    if pickup then
+        RemoteFunction:InvokeServer("Pickup Ascender")
+        return
+    end
+    RemoteEvent:FireServer("Set Ascender Mode", mode)
+    if mode ~= "" then
+        task.wait(1)
+    end
+end
+
+local function DropSword(swordId)
+	swordId = tostring(swordId)
+	RemoteEvent:FireServer("Drop Sword", swordId)
+	RemoteEvent:FireServer("Set Hotbar", swordId, "Inventory")
+	task.wait(0.5)
+end
+
+local function GetSwordObject(swordName)
+	return SwordsFolder:FindFirstChild(swordName)
+end
+
+-- Sword UI is stored separately in PlayerGui as SwordBox_<GUID>.
+-- First try the sword's ID directly; if the UI uses a different GUID,
+-- fall back to matching the SurfaceGui Adornee to the physical sword model.
+local function GetSwordInfo(sword)
+	if not sword then
+		return nil
+	end
+
+	local function GetInfoFromBox(swordBox)
+		if not swordBox then
+			return nil
+		end
+
+		local info = swordBox:FindFirstChild("ItemInfo")
+			or swordBox:FindFirstChild("ItemInfo", true)
+
+		if info and info:FindFirstChild("RarityQuality") then
+			return info
+		end
+
+		return nil
+	end
+
+	-- In the new UI, the SwordBox suffix can be the sword's unique ID.
+	local directBox = PlayerGui:FindFirstChild("SwordBox_" .. tostring(sword.Name))
+	local directInfo = GetInfoFromBox(directBox)
+	if directInfo then
+		return directInfo
+	end
+
+	local swordObj = GetSwordObject(sword.Name)
+	if not swordObj then
+		return nil
+	end
+
+	for _, swordBox in ipairs(PlayerGui:GetChildren()) do
+		if swordBox.Name:match("^SwordBox_") then
+			local info = GetInfoFromBox(swordBox)
+			if info then
+				for _, descendant in ipairs(swordBox:GetDescendants()) do
+					if descendant:IsA("SurfaceGui") and descendant.Adornee then
+						local adornee = descendant.Adornee
+
+						if adornee == swordObj
+							or adornee.Parent == swordObj
+							or adornee:IsDescendantOf(swordObj) then
+							return info
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function GetCurrentSword()
+	return PlrStats.Ascender:GetChildren()[1]
+end
+
+local function GetCurrentSwordRarity()
+	local info = GetSwordInfo(GetCurrentSword())
+	if not info or not info:FindFirstChild("RarityQuality") then
+		return nil
+	end
+	return getSwordRarityFromText(info.RarityQuality.Text)
+end
+
+local function GetCurrentSwordQuality()
+	local info = GetSwordInfo(GetCurrentSword())
+	if not info or not info:FindFirstChild("RarityQuality") then
+		return nil
+	end
+	return getSwordQualityFromText(info.RarityQuality.Text)
+end
+
+local function GetCurrentSwordMold()
+	local info = GetSwordInfo(GetCurrentSword())
+	if not info or not info:FindFirstChild("Mold") then
+		return nil
+	end
+	return MoldIndex[info.Mold.Text]
+end
+
+local function GetCurrentSwordClass()
+	local info = GetSwordInfo(GetCurrentSword())
+	if not info or not info:FindFirstChild("Class") then
+		return nil
+	end
+	local className = info.Class.Text:match("^(%S+)")
+	return ClassIndex[className]
+end
+
+local function SortSwordsByValue(swords, getValue)
+	table.sort(swords, function(a, b)
+		local aValue = getValue(a) or 0
+		local bValue = getValue(b) or 0
+
+		if SwordAscendingOrder == "Highest" then
+			return aValue > bValue
+		end
+
+		return aValue < bValue
+	end)
+
+	return swords
+end
+
+local function GetBankSwordsThatNeedAscending(targetNumber, getValue)
+	local swords = {}
+
+	if not targetNumber then
+		return swords
+	end
+
+	for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
+		local value = getValue(sword)
+
+		if value and value < targetNumber then
+			table.insert(swords, sword)
+		end
+	end
+
+	return SortSwordsByValue(swords, getValue)
+end
+
+local function GetRarityBankSwordsThatNeedAscending()
+	return GetBankSwordsThatNeedAscending(RarityTargetNumber, function(sword)
+		local info = GetSwordInfo(sword)
+		if info then
+			return getSwordRarityFromText(info.RarityQuality.Text)
+		end
+	end)
+end
+
+local function GetQualityBankSwordsThatNeedAscending()
+	return GetBankSwordsThatNeedAscending(QualityTargetNumber, function(sword)
+		local info = GetSwordInfo(sword)
+		if info then
+			return getSwordQualityFromText(info.RarityQuality.Text)
+		end
+	end)
+end
+
+local function GetMoldBankSwordsThatNeedAscending()
+	return GetBankSwordsThatNeedAscending(MoldTargetNumber, function(sword)
+		local info = GetSwordInfo(sword)
+		if info then
+			return MoldIndex[info.Mold.Text]
+		end
+	end)
+end
+
+local function GetClassBankSwordsThatNeedAscending()
+	return GetBankSwordsThatNeedAscending(ClassTargetNumber, function(sword)
+		local info = GetSwordInfo(sword)
+		if info then
+			local className = info.Class.Text:match("^(%S+)")
+			return ClassIndex[className]
+		end
+	end)
+end
+
+local function BankSword()
+    local currentSword = GetCurrentSword()
+    if not currentSword then
+        return false
+    end
+
+    local swordName = currentSword.Name
+    ChangeAscenderMode(nil, true)
+    task.wait(0.25)
+    TP("Bank")
+    DropSword(swordName)
+
+    -- Do not let the Ascender worker select another sword while the previous
+    -- sword is still registered inside the machine or has not appeared in Bank.
+    local timeout = tick() + 6
+    repeat
+        task.wait(0.1)
+    until (not GetCurrentSword() and PlrStats.Bank:FindFirstChild(swordName)) or tick() >= timeout
+
+    task.wait(0.25)
+    if GetCurrentSword() then
+        warn("Ascender: sword did not leave the machine after banking:", swordName)
+        return false
+    end
+    if not PlrStats.Bank:FindFirstChild(swordName) then
+        warn("Ascender: sword was picked up but did not appear in the bank:", swordName)
+        return false
+    end
+    return true
+end
+
+local function GetCurrentTranscenderSword()
+	return PlrStats.Transcender:GetChildren()[1]
+end
+
+local function InsertSwordIntoTranscender(targetSword)
+	if #PlrStats.Transcender:GetChildren() ~= 0 then
+		return true
+	end
+
+	local swordObj = GetSwordObject(targetSword.Name)
+
+	if not swordObj or not swordObj:FindFirstChild("Main") then
+		return false
+	end
+
+	repeat
+		plr.Character.HumanoidRootPart.CFrame =
+			swordObj.Main.CFrame + Vector3.new(0, 6, 0)
+
+		task.wait(LagPreventionTimeToPickupSwords)
+	until PlrStats.Swords:FindFirstChild(targetSword.Name)
+
+	TP("Transcender")
+	DropSword(targetSword.Name)
+
+	return true
+end
+
+local function PickupTranscender()
+	RemoteFunction:InvokeServer("Pickup Transcender")
+	task.wait(0.5)
+end
+
+local function BankTranscenderSword()
+	local currentSword = GetCurrentTranscenderSword()
+
+	PickupTranscender()
+	TP("Bank")
+
+	if currentSword then
+		DropSword(currentSword.Name)
+	end
+end
+
+-- Omniscender ---------------------------------------------------------------
+local function GetCurrentOmniscenderSword()
+    local container = PlrStats:FindFirstChild("Omniscender")
+    return container and container:GetChildren()[1] or nil
+end
+
+local function GetOmniModel(sword)
+    if not sword then return nil end
+    return GetSwordObject(sword.Name)
+end
+
+local OmniTraits = {
+    {Key = "SwordValue", Attribute = "OmniValue", Mode = "SwordValue"},
+    {Key = "EnchantPower", Attribute = "OmniEnchant", Mode = "EnchantPower"},
+    {Key = "MobRewards", Attribute = "OmniMob", Mode = "MobRewards"}
+}
+
+local function GetOmniTier(model, trait)
+    if not model then return 0 end
+    return OmniscenderModule.Tier(model, trait.Key)
+end
+
+-- Mirror the game's TRAIT_GAP rule explicitly before selecting any mode.
+-- To roll tier N, every Omniscender trait must already be at least N - 2.
+-- This prevents a higher trait from advancing while another trait is too far behind.
+local function CheckOmniPrerequisites(model, trait)
+    if not model then
+        return false, "Sword model unavailable"
+    end
+
+    local currentTier = GetOmniTier(model, trait)
+    local nextTier = currentTier + 1
+    local requiredSupportTier = math.max(0, nextTier - OmniscenderModule.TRAIT_GAP)
+
+    for _, supportTrait in ipairs(OmniTraits) do
+        local supportTier = GetOmniTier(model, supportTrait)
+        if supportTier < requiredSupportTier then
+            return false, string.format(
+                "%s needs %s tier %d before %s can advance to tier %d (currently %d)",
+                supportTrait.Key,
+                supportTrait.Key,
+                requiredSupportTier,
+                trait.Key,
+                nextTier,
+                supportTier
+            )
+        end
+    end
+
+    local quality = model:GetAttribute("Quality")
+    local requiredQuality = OmniscenderModule.QualityReq(nextTier)
+    if typeof(quality) ~= "number" or quality < requiredQuality then
+        return false, string.format(
+            "%s needs quality %d for tier %d (currently %s)",
+            trait.Key,
+            requiredQuality,
+            nextTier,
+            tostring(quality)
+        )
+    end
+
+    local canRoll, reason, maxTier = OmniscenderModule.CanRoll(model, trait.Key)
+    if not canRoll then
+        return false, "Game CanRoll rejected it: " .. tostring(reason)
+    end
+    if maxTier and nextTier > maxTier then
+        return false, string.format("Game allows at most tier %d right now", maxTier)
+    end
+
+    return true
+end
+
+local function GetOmniBankSwordsThatNeedUpgrading()
+    local result = {}
+    for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
+        local model = GetOmniModel(sword)
+        if model then
+            for _, trait in ipairs(OmniTraits) do
+                local requested = ParseOmniTarget(OmniTargets[trait.Key])
+                local target = GetQualityCappedOmniTarget(model, requested)
+                if target and target > 0 and GetOmniTier(model, trait) < target then
+                    local canRoll = OmniscenderModule.CanRoll(model, trait.Key)
+                    if canRoll then
+                        table.insert(result, sword)
+                        break
+                    end
+                end
+            end
+        end
+    end
+    return result
+end
+
+-- Count bank swords with at least one configured, quality-achievable Omni target remaining.
+local function GetOmniBankSwordsLeft()
+    local result = {}
+    local hasTarget = false
+    for _, trait in ipairs(OmniTraits) do
+        if ParseOmniTarget(OmniTargets[trait.Key]) then
+            hasTarget = true
+            break
+        end
+    end
+    if not hasTarget then return result end
+
+    for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
+        local model = GetOmniModel(sword)
+        if model then
+            for _, trait in ipairs(OmniTraits) do
+                local requested = ParseOmniTarget(OmniTargets[trait.Key])
+                local target = GetQualityCappedOmniTarget(model, requested)
+                if target and target > 0 and GetOmniTier(model, trait) < target then
+                    table.insert(result, sword)
+                    break
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function InsertSwordIntoOmniscender(targetSword)
+    local container = PlrStats:FindFirstChild("Omniscender")
+    if not container then
+        warn("Omniscender stats container was not found under Player Stats.")
+        return false
+    end
+    if #container:GetChildren() > 0 then return true end
+
+    local swordObj = GetSwordObject(targetSword.Name)
+    if not swordObj or not swordObj:FindFirstChild("Main") then return false end
+
+    repeat
+        plr.Character.HumanoidRootPart.CFrame = swordObj.Main.CFrame + Vector3.new(0, 6, 0)
+        task.wait(LagPreventionTimeToPickupSwords)
+    until PlrStats.Swords:FindFirstChild(targetSword.Name) or not AscendOmniscender
+
+    if not AscendOmniscender then return false end
+    TP("Omniscender")
+    DropSword(targetSword.Name)
+
+    local timeout = tick() + 5
+    repeat task.wait(0.1) until #container:GetChildren() > 0 or tick() >= timeout
+    return #container:GetChildren() > 0
+end
+
+local function BankOmniscenderSword()
+    local currentSword = GetCurrentOmniscenderSword()
+    if not currentSword then return false end
+    local result = RemoteFunction:InvokeServer("Pickup Omniscender")
+    if result ~= true then
+        warn("Pickup Omniscender did not return true:", result)
+        return false
+    end
+    task.wait(0.25)
+    TP("Bank")
+    DropSword(currentSword.Name)
+    return true
+end
+
+local function RollOmniTrait(sword, trait, targetTier)
+    local model = GetOmniModel(sword)
+    if not model then return false end
+
+    local modeSelected = false
+    local startingTier = GetOmniTier(model, trait)
+    local tierChanged = false
+    local attributeConnection
+
+    -- Listen for the server-replicated star change directly. Polling alone can
+    -- miss the short window before the game ejects the sword after a roll.
+    attributeConnection = model:GetAttributeChangedSignal(trait.Attribute):Connect(function()
+        local updatedModel = GetOmniModel(sword)
+        local updatedTier = GetOmniTier(updatedModel, trait)
+        if updatedTier > startingTier then
+            tierChanged = true
+            if modeSelected then
+                RemoteEvent:FireServer("Set Omniscender Mode", "")
+                modeSelected = false
+            end
+        end
+    end)
+
+    local function CleanupMode()
+        if attributeConnection then
+            attributeConnection:Disconnect()
+            attributeConnection = nil
+        end
+        if modeSelected then
+            RemoteEvent:FireServer("Set Omniscender Mode", "")
+            modeSelected = false
+        end
+    end
+
+    -- Run one star at a time. As soon as the attribute changes, clear the
+    -- mode, allow the machine 0.25s to settle, then let the caller select
+    -- the next trait. This avoids the game ejecting the sword when the
+    -- selected trait has just reached its requested target.
+    while AscendOmniscender do
+        model = GetOmniModel(sword)
+        if not model then
+            CleanupMode()
+            warn("Omniscender: sword model unavailable while rolling", sword.Name)
+            return false
+        end
+
+        local currentTier = GetOmniTier(model, trait)
+        if tierChanged or currentTier > startingTier then
+            CleanupMode()
+            task.wait(0.25)
+            return GetOmniTier(GetOmniModel(sword), trait) >= targetTier
+                or GetOmniTier(GetOmniModel(sword), trait) > startingTier
+        end
+
+        if currentTier >= targetTier then
+            CleanupMode()
+            return true
+        end
+
+        local eligible, reason = CheckOmniPrerequisites(model, trait)
+        if not eligible then
+            CleanupMode()
+            warn("Omniscender prerequisite blocked", trait.Key, "for", sword.Name, "reason:", reason)
+            return false
+        end
+
+        if not modeSelected then
+            RemoteEvent:FireServer("Set Omniscender Mode", trait.Mode)
+            modeSelected = true
+        end
+
+        task.wait(0.05)
+    end
+
+    CleanupMode()
+    return false
+end
+
+local function AreOmniTargetsMet(sword)
+    local model = GetOmniModel(sword)
+    if not model then return false, "Sword model unavailable" end
+
+    local anyRequested = false
+    for _, trait in ipairs(OmniTraits) do
+        local requestedTier = ParseOmniTarget(OmniTargets[trait.Key])
+        if requestedTier then
+            anyRequested = true
+            local targetTier = GetQualityCappedOmniTarget(model, requestedTier) or 0
+            local currentTier = GetOmniTier(model, trait)
+            if currentTier < targetTier then
+                return false, string.format(
+                    "%s is tier %d; achievable target is tier %d (requested %d)",
+                    trait.Key, currentTier, targetTier, requestedTier
+                )
+            end
+        end
+    end
+
+    return anyRequested
+end
+
+local function ProcessOmniscenderSword(sword)
+    local inserted = WithMovementLock(function()
+        return InsertSwordIntoOmniscender(sword)
+    end)
+    if not inserted then return false end
+
+    local currentSword = GetCurrentOmniscenderSword() or sword
+    local anyRequested = false
+    for _, trait in ipairs(OmniTraits) do
+        if ParseOmniTarget(OmniTargets[trait.Key]) then
+            anyRequested = true
+            break
+        end
+    end
+    if not anyRequested then
+        RemoteEvent:FireServer("Set Omniscender Mode", "")
+        WithMovementLock(BankOmniscenderSword)
+        return false
+    end
+
+    -- Keep working on THIS sword until every configured target is met.
+    -- A trait can gain a tier and then become blocked by TRAIT_GAP; detect
+    -- that partial progress from the attributes, not only RollOmniTrait's return.
+    local maxPasses = 12
+    for pass = 1, maxPasses do
+        if not AscendOmniscender then break end
+
+        local complete = AreOmniTargetsMet(currentSword)
+        if complete then
+            RemoteEvent:FireServer("Set Omniscender Mode", "")
+            WithMovementLock(BankOmniscenderSword)
+            return true
+        end
+
+        local progressThisPass = false
+        for _, trait in ipairs(OmniTraits) do
+            if not AscendOmniscender then break end
+
+            local requestedTier = ParseOmniTarget(OmniTargets[trait.Key])
+            local model = GetOmniModel(currentSword)
+            local targetTier = GetQualityCappedOmniTarget(model, requestedTier)
+            if targetTier and targetTier > 0 and model then
+                local beforeTier = GetOmniTier(model, trait)
+                if beforeTier < targetTier then
+                    RollOmniTrait(currentSword, trait, targetTier)
+                    task.wait(0.1)
+                    model = GetOmniModel(currentSword)
+                    local afterTier = GetOmniTier(model, trait)
+                    if afterTier > beforeTier then
+                        progressThisPass = true
+                    end
+                end
+            end
+        end
+
+        local completeAfterPass = AreOmniTargetsMet(currentSword)
+        if completeAfterPass then
+            RemoteEvent:FireServer("Set Omniscender Mode", "")
+            WithMovementLock(BankOmniscenderSword)
+            return true
+        end
+
+        if not progressThisPass then
+            local _, reason = AreOmniTargetsMet(currentSword)
+            warn("Omniscender paused; sword remains in the machine until all requested targets are achievable:", currentSword.Name, reason)
+            break
+        end
+    end
+
+    RemoteEvent:FireServer("Set Omniscender Mode", "")
+    -- Deliberately do NOT bank an incomplete sword. RunOmniscender will see
+    -- it still in the machine and resume processing it on the next cycle.
+    task.wait(1)
+    return false
+end
+
+local function RunOmniscender()
+    if not AscendOmniscender then return false end
+    local currentSword = GetCurrentOmniscenderSword()
+    if currentSword then
+        return ProcessOmniscenderSword(currentSword)
+    end
+    local swords = GetOmniBankSwordsThatNeedUpgrading()
+    if #swords == 0 then return false end
+    return ProcessOmniscenderSword(swords[1])
+end
+
+local function GetEnchantValueFromInfo(info, enchantName)
+	local enchants = info:FindFirstChild("Enchants")
+	if not enchants then
+		return nil
+	end
+
+	local label = enchants:FindFirstChild(enchantName)
+	if not label then
+		return nil
+	end
+
+	return label.Text
+end
+
+local function GetEnchantTierNumber(value)
+	if not value then
+		return nil
+	end
+
+	value = tostring(value):lower()
+
+	local color, symbol = value:match("<font color=[\"'](#[%da-f]+)[\"']>(%+%+)</font>")
+
+	if not color then
+		color, symbol = value:match("<font color=[\"'](#[%da-f]+)[\"']>(%+)</font>")
+	end
+
+	if not color then
+		color, symbol = value:match("<font color=[\"'](#[%da-f]+)[\"']>(%-)</font>")
+	end
+
+	if not color or not symbol then
+		return nil
+	end
+
+	local key = "<font color='" .. color .. "'>" .. symbol .. "</font>"
+	return EnchantTiers[key]
+end
+
+local function IsEnchantAtOrAboveTarget(value)
+	local valueNumber = GetEnchantTierNumber(value)
+	local targetNumber = GetEnchantTierNumber(TranscendTarget)
+
+	return valueNumber and targetNumber and valueNumber >= targetNumber
+end
+
+local function SwordNeedsTranscending(sword)
+	local info = GetSwordInfo(sword)
+	if not info then
+		return false
+	end
+
+	local targetNumber = GetEnchantTierNumber(TranscendTarget)
+	if not targetNumber then
+		return false
+	end
+
+	for _, enchantName in ipairs({"Enchant1", "Enchant2", "Enchant3"}) do
+		local value = GetEnchantValueFromInfo(info, enchantName)
+		local valueNumber = GetEnchantTierNumber(value)
+
+		if not valueNumber then
+			return true
+		end
+
+		if valueNumber < targetNumber then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function GetTranscendBankSwordsThatNeedAscending()
+	local swords = {}
+
+	for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
+		if SwordNeedsTranscending(sword) then
+			table.insert(swords, sword)
+		end
+	end
+
+	return swords
+end
+
+local function TranscendEnchant(enchantName)
+    if not AscendTranscend then return false end
+    local sword = GetCurrentTranscenderSword()
+    if not sword then return false end
+
+    local info = GetSwordInfo(sword)
+    if not info then return false end
+
+    if IsEnchantAtOrAboveTarget(GetEnchantValueFromInfo(info, enchantName)) then
+        return true
+    end
+
+    RemoteEvent:FireServer("Set Transcender Mode", enchantName)
+
+    while AscendTranscend do
+        task.wait(0.1)
+        info = GetSwordInfo(sword)
+        if not info then
+            RemoteEvent:FireServer("Set Transcender Mode", "")
+            return false
+        end
+        if IsEnchantAtOrAboveTarget(GetEnchantValueFromInfo(info, enchantName)) then
+            break
+        end
+        if game:GetService("ReplicatedStorage").Values.Lucks.Detailed.WeatherLuck.Value < MinWeather then
+            break
+        end
+    end
+
+    RemoteEvent:FireServer("Set Transcender Mode", "")
+    if not AscendTranscend then return false end
+    task.wait(2.25)
+    if not AscendTranscend then return false end
+    return true
+end
+
+local function GetWeatherNames()
+	local rawText = Players.LocalPlayer.PlayerGui.Main.Level.WeatherLuck.Text
+	local weatherNames = {}
+
+	for weatherName in rawText:gmatch(">([^<>%[]+)%s*%[x[%d%.]+%]</font>") do
+		weatherName = weatherName:gsub("^%s+", ""):gsub("%s+$", "")
+
+		if weatherName ~= "" then
+			table.insert(weatherNames, weatherName)
+		end
+	end
+
+	if #weatherNames == 0 then
+		return "None"
+	end
+
+	return table.concat(weatherNames, ", ")
+end
+
+--Sword Helper
+local function InsertSword(targetSword)
+    if not enabled then return false end
+	if #PlrStats.Ascender:GetChildren() ~= 0 then
+		return true
+	end
+	local swordObj = GetSwordObject(targetSword.Name)
+
+	if not swordObj then
+		return false
+	end
+	repeat
+		plr.Character.HumanoidRootPart.CFrame =
+			swordObj.Main.CFrame + Vector3.new(0, 6, 0)
+		task.wait(LagPreventionTimeToPickupSwords)
+	until PlrStats.Swords:FindFirstChild(targetSword.Name) or not enabled
+    if not enabled then return false end
+	TP("Ascender")
+	DropSword(targetSword.Name)
+	return true
+end
+
+local function Ascend(mode, duration)
+    if not enabled then return false end
+	ChangeAscenderMode(mode)
+	local start = tick()
+	repeat
+		task.wait(0.1)
+	until tick() - start >= duration or not enabled
+    if not enabled then
+        ChangeAscenderMode("")
+        return false
+    end
+    return true
+end
+
+local function WaitForAscendData(upgradeType, wantedValue, timeout)
+	local startWait = tick()
+
+	repeat
+		local queue = AscendNotificationQueue[upgradeType]
+
+		for i = #queue, 1, -1 do
+			local data = queue[i]
+
+			if data.Value == wantedValue then
+				table.remove(queue, i)
+				return data
+			end
+		end
+
+		task.wait(0.1)
+	until tick() - startWait >= timeout
+
+	return nil
+end
+
+local function SendAscendWebhook(TimeTaken, UpgradeType, AscendStartTime)
+	if not _G.WebhookURL or _G.WebhookURL == "" then
+		return
+	end
+
+	local sword = GetCurrentSword()
+	if not sword then
+		return
+	end
+
+	local info = GetSwordInfo(sword)
+	if not info then
+		return
+	end
+
+	local RarValue = tostring(info.RarityQuality.Text:match("</font>%s*(.+)") or "Unknown")
+	local QualValue = tostring(info.RarityQuality.Text:match('">(.-)</font>') or "Unknown")
+	local MolValue = tostring(info.Mold.Text or "Unknown")
+	local SendTitle = "⚔️ Your Sword Ascended! (??? RNG)"
+
+	local currentSwordName = sword.Name
+
+	WebhookSwordData[currentSwordName] = WebhookSwordData[currentSwordName] or {
+		Rarity = {},
+		Quality = {},
+		Mold = {}
+	}
+
+local swordWebhookData = WebhookSwordData[currentSwordName]
+	
+	local WantedValue
+
+	if UpgradeType == "Rarity" then
+		WantedValue = RarValue
+	elseif UpgradeType == "Quality" then
+		WantedValue = QualValue
+	elseif UpgradeType == "Mold" then
+		WantedValue = MolValue
+	end
+
+local ascendData = WaitForAscendData(UpgradeType, WantedValue, 5)
+	if ascendData then
+
+	SendTitle = "⚔️ "..plr.Name.."'s "
+		.. ascendData.Type
+		.. " Ascended to "
+		.. ascendData.Value
+		.. " ("
+		.. ascendData.RNG
+		.. " RNG)"
+
+	swordWebhookData[UpgradeType] = {
+		Value = ascendData.Value,
+		RNG = ascendData.RNG,
+		TimeTaken = tostring(math.floor(TimeTaken * 10) / 10).."s"
+	}
+print("Saved webhook data:", UpgradeType, swordWebhookData[UpgradeType].RNG, swordWebhookData[UpgradeType].TimeTaken)
+end
+local function FormatAscendField(baseValue, data)
+
+	local text = tostring(baseValue)
+
+	if data then
+
+		if data.RNG then
+			text = text .. "\n🎲 RNG: " .. tostring(data.RNG)
+		end
+
+		if data.TimeTaken then
+			text = text .. "\n⏱ Time: " .. tostring(data.TimeTaken)
+		end
+	end
+
+	return text
+end
+
+	local Body = HttpService:JSONEncode({
+        username = "Abbi's Webhook Bot",
+        avatar_url = "",
+
+        content = "",
+
+        embeds = {
+            {
+				title = SendTitle,
+				color = 5793266,
+				fields = {
+	{
+		name = "Rarity",
+		value = FormatAscendField(RarValue, swordWebhookData.Rarity),
+		inline = true
+	},
+	{
+		name = "Quality",
+		value = FormatAscendField(QualValue, swordWebhookData.Quality),
+		inline = true
+	},
+	{
+		name = "Mold",
+		value = FormatAscendField(MolValue, swordWebhookData.Mold),
+		inline = true
+	}
+}
+			},
+			{
+				title = "Additional Info",
+				color = 5793266,
+				fields = {
+					{ name = "Weathers Active", value = GetWeatherNames(), inline = true },
+					{ name = "", value = "", inline = true},
+					{ name = "Total Luck Boost", value = tostring(game:GetService("ReplicatedStorage").Values.Lucks.Detailed.WeatherLuck.Value).."x", inline = true }
+					
+				}
+			}
+        }
+    })
+
+local requestFunc = syn and syn.request or http_request or request
+
+if requestFunc then
+	local url = _G.WebhookURL .. "?wait=true"
+	local method = "POST"
+
+	local savedMessageId = WebhookMessages[currentSwordName]
+
+	if savedMessageId then
+		url = _G.WebhookURL .. "/messages/" .. savedMessageId
+		method = "PATCH"
+	end
+
+	local response = requestFunc({
+		Url = url,
+		Method = method,
+		Headers = {
+			["Content-Type"] = "application/json"
+		},
+		Body = Body
+	})
+
+	if response and response.Body and method == "POST" then
+		local success, decoded = pcall(function()
+			return HttpService:JSONDecode(response.Body)
+		end)
+
+		if success and decoded and decoded.id then
+			WebhookMessages[currentSwordName] = decoded.id
+		else
+			warn("Webhook sent, but could not save message ID:", response.Body)
+		end
+	end
+end
+end
+
+
+
+local function RunTranscender()
+	if not AscendTranscend then
+		return false
+	end
+	if game:GetService("ReplicatedStorage").Values.Lucks.Detailed.WeatherLuck.Value < MinWeather then
+		local CheckTrans = GetCurrentTranscenderSword()
+		if CheckTrans then
+			WithMovementLock(function()
+				BankTranscenderSword()
+			end)
+		end
+		return false
+	end
+	local sword = GetCurrentTranscenderSword()
+
+	if not sword then
+		local swords = GetTranscendBankSwordsThatNeedAscending()
+
+		if #swords == 0 then
+			return false
+		end
+
+		local inserted = WithMovementLock(function()
+			return InsertSwordIntoTranscender(swords[1])
+		end)
+
+		if not inserted then
+			return false
+		end
+
+		repeat
+        task.wait(0.1)
+        sword = GetCurrentTranscenderSword()
+    until sword or not AscendTranscend
+    if not AscendTranscend then
+        WithMovementLock(BankTranscenderSword)
+        return false
+    end
+	end
+
+	for _, enchant in ipairs({"Enchant1", "Enchant2", "Enchant3"}) do
+        if not AscendTranscend then break end
+        if game:GetService("ReplicatedStorage").Values.Lucks.Detailed.WeatherLuck.Value >= MinWeather then
+            TranscendEnchant(enchant)
+        end
+    end
+
+    RemoteEvent:FireServer("Set Transcender Mode", "")
+    WithMovementLock(function()
+        BankTranscenderSword()
+    end)
+
+	return true
+end
+
+local Tasks = {
+
+	Rarity = function()
+		if not AscendRarity or not RarityTargetNumber then
+			return false
+		end
+		local swords = GetRarityBankSwordsThatNeedAscending()
+		if #swords == 0 then
+			return false
+		end
+		local sword = swords[1]
+		local inserted = WithMovementLock(function()
+			return InsertSword(sword)
+		end)
+		if not inserted then
+			return false
+		end
+		local startTime = tick()
+		LastAscendDataByType["Rarity"] = nil
+		ChangeAscenderMode("Rarity")
+		repeat
+			task.wait(0.1)
+		until (GetCurrentSwordRarity() or 0) >= RarityTargetNumber or not enabled
+        if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+		SendAscendWebhook(tick() - startTime, "Rarity", startTime)
+        WithMovementLock(BankSword)
+        return true
+    end,
+
+    Quality = function()
+	if not AscendQuality or not QualityTargetNumber then
+		return false
+	end
+
+	------------------------------------------------
+	-- Handle sword already inside Ascender
+	------------------------------------------------
+
+	local currentSword = GetCurrentSword()
+
+	if currentSword then
+		if (GetCurrentSwordQuality() or 0) >= QualityTargetNumber then
+			WithMovementLock(BankSword)
+			return true
+		end
+
+		ChangeAscenderMode("Quality")
+
+		repeat
+			task.wait(0.1)
+		until (GetCurrentSwordQuality() or 0) >= QualityTargetNumber or not enabled
+        if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+
+		SendAscendWebhook(0, "Quality", tick())
+
+		WithMovementLock(BankSword)
+
+		return true
+	end
+
+	------------------------------------------------
+	-- NO sword in Ascender -> search bank
+	------------------------------------------------
+
+	local swords = GetQualityBankSwordsThatNeedAscending()
+
+	if #swords == 0 then
+		return false
+	end
+
+	local sword = swords[1]
+
+	local inserted = WithMovementLock(function()
+		return InsertSword(sword)
+	end)
+
+	if not inserted then
+		return false
+	end
+
+	local startTime = tick()
+
+	ChangeAscenderMode("Quality")
+
+	repeat
+		task.wait(0.1)
+	until (GetCurrentSwordQuality() or 0) >= QualityTargetNumber or not enabled
+    if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+
+	SendAscendWebhook(tick() - startTime, "Quality", startTime)
+
+	WithMovementLock(BankSword)
+
+	return true
+	end,
+
+	Mold = function()
+		if not AscendMold or not MoldTargetNumber then
+			return false
+		end
+		local swords = GetMoldBankSwordsThatNeedAscending()
+		if #swords == 0 then
+			return false
+		end
+		local sword = swords[1]
+		local inserted = WithMovementLock(function()
+			return InsertSword(sword)
+		end)
+
+		if not inserted then
+			return false
+		end
+		local startTime = tick()
+		LastAscendDataByType["Mold"] = nil
+		ChangeAscenderMode("Mold")
+		repeat
+			task.wait(0.1)
+		until (GetCurrentSwordMold() or 0) >= MoldTargetNumber or not enabled
+        if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+		SendAscendWebhook(tick() - startTime, "Mold", startTime)
+	    		WithMovementLock(function()
+					BankSword()
+				end)
+		return true
+	end,
+
+	Class = function()
+		if not AscendClass or not ClassTargetNumber then
+			return false
+		end
+		local swords = GetClassBankSwordsThatNeedAscending()
+		if #swords == 0 then
+			return false
+		end
+		local sword = swords[1]
+		local inserted = WithMovementLock(function()
+			return InsertSword(sword)
+		end)
+
+		if not inserted then
+			return false
+		end
+		ChangeAscenderMode("Class")
+		repeat
+			task.wait(0.1)
+		until (GetCurrentSwordClass() or 0) >= ClassTargetNumber or not enabled
+        if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+	    		WithMovementLock(function()
+					BankSword()
+				end)
+		return true
+	end,
+
+    Enchant = function()
+	    if not AscendEnchant then
+	    	return false
+	    end
+	    for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
+	    	if not CompletedTimedAscends.Enchant[sword.Name] then
+	    		CompletedTimedAscends.Enchant[sword.Name] = true
+	    		local inserted = WithMovementLock(function()
+					return InsertSword(sword)
+				end)
+
+				if not inserted then
+					return false
+				end
+	    		Ascend("Enchant", _G.EnchantTime)
+                if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+	    		WithMovementLock(function()
+					BankSword()
+				end)
+	    		return true
+	    	end
+	    end
+	    return false
+    end,
+
+    Level = function()
+	    if not AscendLevel then
+	    	return false
+	    end
+	    for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
+	    	if not CompletedTimedAscends.Level[sword.Name] then
+	    		CompletedTimedAscends.Level[sword.Name] = true
+	    		local inserted = WithMovementLock(function()
+					return InsertSword(sword)
+				end)
+
+				if not inserted then
+					return false
+				end
+	    		Ascend("Level", _G.LevelTime)
+                if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+	    		WithMovementLock(function()
+					BankSword()
+				end)
+	    		return true
+	    	end
+	    end
+	    return false
+    end
+}
+
+-- Progressive Mode advances the four Ascender target tiers only.
+-- It deliberately ignores Enchant, Level, Omniscender and Transcender.
+local function AdvanceProgressiveTargetsIfComplete()
+    if not progressiveMode or not enabled then
+        return false
+    end
+
+    -- Do not advance while a sword is still inside the Ascender, or while
+    -- there are no banked swords to evaluate.
+    if GetCurrentSword() then
+        return false
+    end
+
+    local bankSwords = PlrStats.Bank:GetChildren()
+    if #bankSwords == 0 then
+        return false
+    end
+
+    -- Only the enabled Ascender targets participate. Enchant, Level,
+    -- Omniscender and Transcender are deliberately excluded.
+    local hasActiveTarget = AscendRarity or AscendQuality or AscendMold or AscendClass
+    if not hasActiveTarget then
+        return false
+    end
+
+    -- IMPORTANT: evaluate every enabled stat on EVERY banked sword in one
+    -- pass. Do not use the individual task queues here: those queues can be
+    -- empty for reasons other than the whole progressive round being done.
+    for _, sword in ipairs(bankSwords) do
+        local info = GetSwordInfo(sword)
+        if not info then
+            return false
+        end
+
+        if AscendRarity then
+            local value = info:FindFirstChild("RarityQuality")
+                and getSwordRarityFromText(info.RarityQuality.Text)
+            if not value or not RarityTargetNumber or value < RarityTargetNumber then
+                return false
+            end
+        end
+
+        if AscendQuality then
+            local value = info:FindFirstChild("RarityQuality")
+                and getSwordQualityFromText(info.RarityQuality.Text)
+            if not value or not QualityTargetNumber or value < QualityTargetNumber then
+                return false
+            end
+        end
+
+        if AscendMold then
+            local value = info:FindFirstChild("Mold") and MoldIndex[info.Mold.Text]
+            if not value or not MoldTargetNumber or value < MoldTargetNumber then
+                return false
+            end
+        end
+
+        if AscendClass then
+            local classLabel = info:FindFirstChild("Class")
+            local className = classLabel and classLabel.Text:match("^(%S+)")
+            local value = className and ClassIndex[className]
+            if not value or not ClassTargetNumber or value < ClassTargetNumber then
+                return false
+            end
+        end
+    end
+
+    -- Resolve every next tier first so we never partially advance targets.
+    local nextRarity = RarityModule[(RarityTargetNumber or 0) + 1]
+    local nextQuality = QualityModule[(QualityTargetNumber or 0) + 1]
+    local nextMold = MoldModule[(MoldTargetNumber or 0) + 1]
+    local nextClass = ClassModule[(ClassTargetNumber or 0) + 1]
+
+    if not (nextRarity and nextRarity.Name and nextQuality and nextQuality.Name
+        and nextMold and nextMold.Name and nextClass and nextClass.Name) then
+        progressiveMode = false
+        _G.ProgressiveMode = false
+        progressiveButton.Text = "PROGRESSIVE: OFF"
+        progressiveButton.BackgroundColor3 = Theme.Off
+        SaveSettings()
+        warn("Progressive Mode stopped: one or more Ascender target lists have reached their final tier.")
+        return false
+    end
+
+    RarityTarget = nextRarity.Name
+    QualityTarget = nextQuality.Name
+    MoldTarget = nextMold.Name
+    ClassTarget = nextClass.Name
+
+    RarityTargetNumber = (RarityTargetNumber or 0) + 1
+    QualityTargetNumber = (QualityTargetNumber or 0) + 1
+    MoldTargetNumber = (MoldTargetNumber or 0) + 1
+    ClassTargetNumber = (ClassTargetNumber or 0) + 1
+
+    _G.TargetRarity = RarityTarget
+    _G.TargetQuality = QualityTarget
+    _G.TargetMold = MoldTarget
+    _G.TargetClass = ClassTarget
+
+    RarityTargetBox.Text = RarityTarget
+    QualityTargetBox.Text = QualityTarget
+    MoldTargetBox.Text = MoldTarget
+    ClassTargetBox.Text = ClassTarget
+
+    SaveSettings()
+    task.defer(RefreshCounts)
+    print("Progressive Mode advanced Ascender targets:", RarityTarget, QualityTarget, MoldTarget, ClassTarget)
+    return true
+end
+
+local function UpdateUI(Rar, Qual, Mol, Clas, Ench, Lev, Trans, Omni)
+	if ToggleButtons.Rarity then
+		ToggleButtons.Rarity.Refresh(" [" .. Rar .. "]")
+	end
+
+	if ToggleButtons.Quality then
+		ToggleButtons.Quality.Refresh(" [" .. Qual .. "]")
+	end
+
+	if ToggleButtons.Mold then
+		ToggleButtons.Mold.Refresh(" [" .. Mol .. "]")
+	end
+
+	if ToggleButtons.Class then
+		ToggleButtons.Class.Refresh(" [" .. Clas .. "]")
+	end
+
+	if ToggleButtons.Enchant then
+		ToggleButtons.Enchant.Refresh(" [" .. Ench .. "]")
+	end
+
+	if ToggleButtons.Level then
+		ToggleButtons.Level.Refresh(" [" .. Lev .. "]")
+	end
+
+	-- The UI toggle is named "Transcender" (not "Transcend").
+	-- Keep its remaining-swords tally in sync with the bank count.
+	if ToggleButtons.Transcender then
+		ToggleButtons.Transcender.Refresh(" [" .. Trans .. "]")
+	end
+
+    if ToggleButtons.Omniscender then
+        ToggleButtons.Omniscender.Refresh(" [" .. Omni .. "]")
+    end
+end
+
+RefreshCounts = function()
+	UpdateUI(
+		#GetRarityBankSwordsThatNeedAscending(),
+		#GetQualityBankSwordsThatNeedAscending(),
+		#GetMoldBankSwordsThatNeedAscending(),
+		#GetClassBankSwordsThatNeedAscending(),
+		GetTimedAscendSwordsLeft("Enchant"),
+		GetTimedAscendSwordsLeft("Level"),
+		#GetTranscendBankSwordsThatNeedAscending(),
+        #GetOmniBankSwordsLeft()
+	)
+end
+
+PlrStats.Bank.ChildAdded:Connect(function()
+	task.wait(0.5)
+	RefreshCounts()
+end)
+
+PlrStats.Bank.ChildRemoved:Connect(function()
+	task.wait(0.2)
+	RefreshCounts()
+end)
+
+task.spawn(function()
+	while gui.Parent do
+		RefreshCounts()
+		task.wait(0.25)
+	end
+end)
+
+task.spawn(function()
+    while true do
+        if enabled then
+            for _, taskName in ipairs(Order) do
+                if not enabled then break end
+
+                local taskFunction = Tasks[taskName]
+                if taskFunction then
+                    local completed = taskFunction()
+                    if completed then
+                        -- Allow the bank/UI replication to settle before the next
+                        -- task scans for the next sword.
+                        task.wait(0.35)
+                        break
+                    end
+                else
+                    warn("Invalid task in Order table:", taskName)
+                end
+            end
+
+            if enabled then
+                AdvanceProgressiveTargetsIfComplete()
+            end
+        end
+        task.wait(0.1)
+    end
+end)
+
+-- Transcender runs independently of the Ascender master switch.
+task.spawn(function()
+    while true do
+        if AscendTranscend then
+            RunTranscender()
+        end
+
+        task.wait(0.1)
+    end
+end)
+
+-- Omniscender runs independently of the Ascender master switch.
+-- Its own UI toggle controls this worker; movement is still coordinated
+-- through the shared WithMovementLock() used by the other automation modes.
+task.spawn(function()
+    while true do
+        if AscendOmniscender then
+            RunOmniscender()
+        end
+        task.wait(0.1)
+    end
+end)
