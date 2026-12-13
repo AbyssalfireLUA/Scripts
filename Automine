@@ -1,5 +1,5 @@
 --[[
-    V1.0.6
+    V1.0.7
 ]]
 
 print("[Auto Miner] Script started; setting up...")
@@ -42,12 +42,15 @@ local currentID = nil
 local currentTargetBlock = nil
 local currentTargetOreName = nil
 local currentTargetInventoryBefore = nil
+local currentTargetYieldReserved = false
+local yieldTrackers = {} -- per-ore HUD baselines and queued Auto Miner breaks
 local workerToken = 0
 
 -- Session-only totals: incremented only when the Auto Miner's current target is removed.
 local autoMinedCounts = {}
 local autoMinedTotal = 0
 local refreshCounterDisplay -- assigned after the counter UI is created
+local gui -- forward declaration for yield reconciliation lifetime
 local ensureCountRow
 
 -- Cave scanner: looks for dense 3D pockets of empty cells, allowing them to
@@ -359,37 +362,103 @@ local function readHudOreCount(oreName)
     return math.floor(number + 0.5)
 end
 
-local function beginTargetYieldSnapshot(oreName)
-    if not oreName then return nil end
-    return readHudOreCount(oreName)
+local function getYieldTracker(oreName)
+    local tracker = yieldTrackers[oreName]
+    if not tracker then
+        tracker = {
+            lastCount = readHudOreCount(oreName),
+            pendingBreaks = 0,
+            settleUntil = 0,
+            lastChange = 0,
+        }
+        yieldTrackers[oreName] = tracker
+    end
+    return tracker
 end
 
+local function beginTargetYieldSnapshot(oreName)
+    if not oreName then return nil end
+    local tracker = getYieldTracker(oreName)
+    local currentCount = readHudOreCount(oreName)
+    -- Keep the baseline current whenever no Auto Miner break is awaiting a HUD update.
+    if currentCount ~= nil and tracker.pendingBreaks == 0 and os.clock() >= tracker.settleUntil then
+        tracker.lastCount = currentCount
+    end
+    return tracker.lastCount
+end
+
+local function reserveAutoMinedOre(oreName)
+    if not oreName then return end
+    local tracker = getYieldTracker(oreName)
+    local currentCount = readHudOreCount(oreName)
+    if currentCount ~= nil and tracker.pendingBreaks == 0 and os.clock() > tracker.settleUntil then
+        tracker.lastCount = currentCount
+    elseif tracker.lastCount == nil then
+        tracker.lastCount = currentCount
+    end
+    tracker.pendingBreaks = tracker.pendingBreaks + 1
+end
+
+local function cancelAutoMinedOreReservation(oreName)
+    if not oreName then return end
+    local tracker = yieldTrackers[oreName]
+    if tracker then
+        tracker.pendingBreaks = math.max(0, tracker.pendingBreaks - 1)
+    end
+end
+
+-- Reconcile HUD changes independently of the mining loop. This allows several
+-- breaks to be pending at once and captures batched inventory updates.
+task.spawn(function()
+    while gui == nil or gui.Parent do
+        for oreName, tracker in pairs(yieldTrackers) do
+            local currentCount = readHudOreCount(oreName)
+            if currentCount ~= nil then
+                if tracker.lastCount == nil then
+                    tracker.lastCount = currentCount
+                elseif currentCount > tracker.lastCount then
+                    local gained = currentCount - tracker.lastCount
+                    tracker.lastCount = currentCount
+                    if tracker.pendingBreaks > 0 or os.clock() <= tracker.settleUntil then
+                        autoMinedCounts[oreName] = (autoMinedCounts[oreName] or 0) + gained
+                        autoMinedTotal = autoMinedTotal + gained
+                        tracker.pendingBreaks = math.max(0, tracker.pendingBreaks - 1)
+                        tracker.lastChange = os.clock()
+                        tracker.settleUntil = tracker.lastChange + 0.65
+                        if refreshCounterDisplay then refreshCounterDisplay() end
+                        print(string.format(
+                            "[Auto Miner] Confirmed HUD yield: %s +%d | Session total: %d",
+                            oreName, gained, autoMinedTotal
+                        ))
+                    end
+                elseif currentCount < tracker.lastCount then
+                    -- Inventory may have been spent/sold. Rebase without counting it.
+                    tracker.lastCount = currentCount
+                end
+
+                -- After a quiet settling window, stop attributing later manual changes.
+                if tracker.pendingBreaks == 0 and os.clock() > tracker.settleUntil then
+                    tracker.lastCount = currentCount
+                end
+            end
+        end
+        task.wait(0.1)
+    end
+end)
+
 MineBlocks.ChildRemoved:Connect(function(block)
-    -- Only count the exact block selected by this Auto Miner instance.
+    -- Only queue a yield when the exact current Auto Miner target disappears.
     if running and currentTargetBlock == block then
         local minedType = currentTargetOreName or "Stone"
-        local beforeCount = currentTargetInventoryBefore
         currentTargetBlock, currentTargetOreName, currentTargetInventoryBefore = nil, nil, nil
-        task.spawn(function()
-            local gained = 1 -- Stone has no ore tile in CornerHud.
-            if minedType ~= "Stone" and beforeCount ~= nil then
-                local afterCount = readHudOreCount(minedType)
-                for _ = 1, 20 do
-                    if afterCount and afterCount > beforeCount then break end
-                    task.wait(0.15)
-                    afterCount = readHudOreCount(minedType)
-                end
-                gained = afterCount and math.max(0, afterCount - beforeCount) or 0
-            end
-            if gained > 0 then
-                autoMinedCounts[minedType] = (autoMinedCounts[minedType] or 0) + gained
-                autoMinedTotal = autoMinedTotal + gained
-                if refreshCounterDisplay then refreshCounterDisplay() end
-                print(string.format("[Auto Miner] Yield: %s +%d | Session total: %d", minedType, gained, autoMinedTotal))
-            else
-                warn("[Auto Miner] Could not confirm HUD yield for " .. minedType .. "; no estimated yield added.")
-            end
-        end)
+        currentTargetYieldReserved = false
+        if minedType == "Stone" then
+            autoMinedCounts.Stone = (autoMinedCounts.Stone or 0) + 1
+            autoMinedTotal = autoMinedTotal + 1
+            if refreshCounterDisplay then refreshCounterDisplay() end
+        else
+            registerAutoMinedOre(minedType)
+        end
     end
     blockCache[block] = nil
 end)
@@ -587,6 +656,10 @@ local function stopCaveScanner()
 end
 
 local function stopCurrentTarget()
+    if currentTargetYieldReserved then
+        cancelAutoMinedOreReservation(currentTargetOreName)
+        currentTargetYieldReserved = false
+    end
     if currentID ~= nil then
         pcall(function()
             Remote:FireServer("Mine Target", -1)
@@ -648,7 +721,7 @@ end
 -- UI
 local filterFrame -- forward declaration for the counts-panel toggle
 local filtersButton
-local gui = Instance.new("ScreenGui")
+gui = Instance.new("ScreenGui")
 gui.Name = "MineBlocksAutoMiner"
 gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -1197,6 +1270,10 @@ local function startMining()
 
                 currentTargetBlock = block
                 currentTargetOreName = oreName
+                if oreName and not currentTargetYieldReserved then
+                    reserveAutoMinedOre(oreName)
+                    currentTargetYieldReserved = true
+                end
 
                 status.Text = string.format(
                     "%s | %.1f studs | ID %d",
