@@ -1,0 +1,974 @@
+print("[Auto Miner] Script started; setting up...")
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    error("[Auto Miner] LocalPlayer is unavailable.")
+end
+
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 10)
+local MineBlocks = workspace:WaitForChild("MineBlocks", 10)
+local Paper = ReplicatedStorage:WaitForChild("Paper", 10)
+local Remotes = Paper and Paper:WaitForChild("Remotes", 10)
+local Remote = Remotes and Remotes:WaitForChild("__remoteevent", 10)
+
+if not PlayerGui then error("[Auto Miner] PlayerGui was not found.") end
+if not MineBlocks then error("[Auto Miner] workspace.MineBlocks was not found.") end
+if not Remote then error("[Auto Miner] Mining remote was not found.") end
+
+print("[Auto Miner] Services found; loading ore textures...")
+
+-- Settings
+local SCAN_RADIUS = 26 -- game module defines mining reach as 26 studs
+local MINE_INTERVAL = 0
+local EMPTY_SCAN_INTERVAL = 0.35
+local TARGET_SWITCH_DELAY = 0
+
+-- Exact grid constants from the game's Mining module
+local WIDTH = 1024
+local BLOCK = 6
+local ORIGIN = Vector3.new(-40000, 0, 0)
+local GRID_CENTER = 511.5 -- exact u7 value from the game's ENTRY/HALF calculation
+
+local running = false
+local currentID = nil
+local workerToken = 0
+
+-- Cave scanner: looks for dense 3D pockets of empty cells, allowing them to
+-- connect to a narrow mined tunnel. This remains a client-side heuristic.
+local caveScanEnabled = false
+local caveScanToken = 0
+local caveHighlights = {}
+local caveButton
+local status -- forward-declared for cave scanner callbacks
+local CAVE_SCAN_XZ = 8       -- cells in each horizontal direction
+local CAVE_SCAN_Y = 6        -- cells above/below player
+local CAVE_MIN_CORE_CELLS = 8 -- minimum dense interior cells to flag
+local CAVE_CORE_NEIGHBORS = 5 -- empty neighbours required for a chamber-core cell
+local CAVE_SCAN_INTERVAL = 2.5
+
+-- All ore types and stone are enabled by default; the filter panel can
+-- independently include/exclude each target type.
+local enabledTypes = { Stone = true }
+
+-- Cache block type once and maintain it through instance events.
+-- Ore name string = recognised ore; false = plain stone.
+-- This avoids scanning every block's descendants on each mining tick.
+local blockCache = {}
+local cacheReady = false
+
+-- Remove an earlier copy of this UI if the script is re-executed.
+local oldGui = PlayerGui:FindFirstChild("MineBlocksAutoMiner")
+if oldGui then
+    oldGui:Destroy()
+end
+
+local function getRoot()
+    local character = LocalPlayer.Character
+    return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+-- Equivalent to the game's CellAt() followed by CellIndex().
+local function getMiningID(position)
+    local cellX = math.floor((position.X - ORIGIN.X) / BLOCK + GRID_CENTER)
+    local cellY = math.floor((ORIGIN.Y - position.Y) / BLOCK)
+    local cellZ = math.floor((position.Z - ORIGIN.Z) / BLOCK + GRID_CENTER)
+
+    return cellX + cellZ * WIDTH + cellY * WIDTH * WIDTH
+end
+
+-- Texture IDs from the supplied Mining module (Ores Image + Icon).
+-- Only blocks displaying one of these known ore textures count as ores.
+local ORE_TEXTURE_NAMES = {
+    ["70545536950075"] = "Nullstone",
+    ["70861217649565"] = "Kingsgold",
+    ["71645176557722"] = "Coral",
+    ["71662572788388"] = "Sulfur",
+    ["71675494439634"] = "Tidestone",
+    ["72165440668870"] = "Iron",
+    ["72243751606884"] = "Krakenite",
+    ["72529618094783"] = "Crystal",
+    ["72595349523375"] = "Crystal",
+    ["72703105161681"] = "Garnet",
+    ["72859047046962"] = "Peat",
+    ["73296631155486"] = "Platinum",
+    ["74006695346922"] = "Seraphite",
+    ["74153073306783"] = "Darkmatter",
+    ["74361551061865"] = "Cobalt",
+    ["74792251127912"] = "Sapphire",
+    ["75096804358180"] = "Amber",
+    ["76363693409767"] = "Aetherium",
+    ["76764738065677"] = "Slag",
+    ["77490874145987"] = "Garnet",
+    ["77961184773431"] = "Dragonglass",
+    ["78157213267445"] = "Cindersoul",
+    ["78265781481784"] = "Celestite",
+    ["79315929848253"] = "Antimatter",
+    ["79715210357188"] = "Sunstone",
+    ["80156834948114"] = "Bloodstone",
+    ["80186494342280"] = "Echostone",
+    ["82807239510290"] = "Angelite",
+    ["83328474810796"] = "Larimar",
+    ["83505753922173"] = "Frostsilver",
+    ["83728005374807"] = "Sunsteel",
+    ["83954624018742"] = "Aetherium",
+    ["84231716204964"] = "Hematite",
+    ["84236437348171"] = "Obsidian",
+    ["84461592318377"] = "Mithril",
+    ["84824209431652"] = "Aquamarine",
+    ["84904784355698"] = "Emerald",
+    ["84937587894747"] = "Obsidian",
+    ["84977710310585"] = "Orichalcum",
+    ["85146415619136"] = "Opal",
+    ["85264977371987"] = "Iridium",
+    ["85295354300504"] = "Starmetal",
+    ["85317005999434"] = "Starmetal",
+    ["85356607541825"] = "Glimmerfrost",
+    ["85392433313296"] = "Pearl",
+    ["86180777940981"] = "Electrum",
+    ["87544251034695"] = "Moonstone",
+    ["87572133382965"] = "Diamond",
+    ["88237365816964"] = "Larimar",
+    ["88397437784617"] = "Amethyst",
+    ["89517687559703"] = "Abalone",
+    ["89561516170002"] = "Quartz",
+    ["89721553038501"] = "Clay",
+    ["90651294233315"] = "Jade",
+    ["91385120293085"] = "Glowstone",
+    ["91508078739850"] = "Flint",
+    ["92129352703566"] = "Glowstone",
+    ["94003530025357"] = "Topaz",
+    ["94514676109052"] = "Celestite",
+    ["94565008806584"] = "Topaz",
+    ["94571260011565"] = "Peridot",
+    ["94926187276411"] = "Firebrand",
+    ["95081722377865"] = "Citrine",
+    ["95256662901525"] = "Meteorite",
+    ["95350066390674"] = "Osmium",
+    ["96170714339184"] = "Seraphite",
+    ["96363143541882"] = "Malachite",
+    ["96803776104913"] = "Leviathite",
+    ["97713731781240"] = "Sapphire",
+    ["98034063334771"] = "Sunstone",
+    ["98498341581731"] = "Copper",
+    ["98802634877567"] = "Onyx",
+    ["99596678917700"] = "Bluesteel",
+    ["100269525329374"] = "Abalone",
+    ["100597967674297"] = "Bismuth",
+    ["100849476436358"] = "Lumenite",
+    ["101572465415937"] = "Glacier",
+    ["101746284312035"] = "Salt",
+    ["102443866824702"] = "Copper",
+    ["102681922235678"] = "Lapis",
+    ["104282993844147"] = "Onyx",
+    ["104754369672868"] = "Bloodstone",
+    ["104882532888965"] = "Amber",
+    ["105531300932936"] = "Tidestone",
+    ["105939499045803"] = "Seaglass",
+    ["106068672694580"] = "Skystone",
+    ["106836651406733"] = "Electrum",
+    ["108234916008257"] = "Coral",
+    ["108903220215606"] = "Gold",
+    ["108994152732672"] = "Iron",
+    ["109255349529459"] = "Salt",
+    ["110123455864407"] = "Azure",
+    ["110168360762995"] = "Dragonglass",
+    ["110326700338996"] = "Magnetite",
+    ["111061782811002"] = "Amethyst",
+    ["111268680471385"] = "Worldheart",
+    ["111507525804844"] = "Coal",
+    ["111717565012870"] = "Antimatter",
+    ["111966081071767"] = "Peridot",
+    ["112524998269123"] = "Meteorite",
+    ["112693631404916"] = "Sunsteel",
+    ["112801792349061"] = "Glimmerfrost",
+    ["113697075246958"] = "Solarite",
+    ["113889662264643"] = "Coal",
+    ["114082601263153"] = "Glacier",
+    ["114608188046329"] = "Kingsgold",
+    ["115396948979282"] = "Cindersoul",
+    ["115572130125376"] = "Emberstone",
+    ["116234685316922"] = "Voidstone",
+    ["116493907169792"] = "Phoenixite",
+    ["116784422590858"] = "Elderheart",
+    ["117098466978618"] = "Turquoise",
+    ["117375813007721"] = "Lapis",
+    ["117673822993723"] = "Citrine",
+    ["118101679973853"] = "Aurelite",
+    ["118325009078098"] = "Phoenixite",
+    ["118992806021468"] = "Azure",
+    ["119548703648303"] = "Bismuth",
+    ["120678765202482"] = "Voidstone",
+    ["120922233695094"] = "Skystone",
+    ["121026327755455"] = "Worldheart",
+    ["122850814916306"] = "Halcyon",
+    ["122918243824254"] = "Jade",
+    ["124023774048938"] = "Emerald",
+    ["124421102917219"] = "Heartfire",
+    ["124471331069924"] = "Opal",
+    ["124579966964992"] = "Elderheart",
+    ["124675784213096"] = "Bronze",
+    ["125167575677236"] = "Firebrand",
+    ["125506779629750"] = "Iridium",
+    ["125912989617553"] = "Aurelite",
+    ["126312583553044"] = "Angelite",
+    ["126332280682938"] = "Turquoise",
+    ["126368400025951"] = "Platinum",
+    ["126829070719068"] = "Silver",
+    ["127880441118218"] = "Aquamarine",
+    ["127941405127049"] = "Lumenite",
+    ["128005209419574"] = "Osmium",
+    ["128181653671325"] = "Sulfur",
+    ["128558152122832"] = "Leviathite",
+    ["129679942102762"] = "Cobalt",
+    ["129790175545580"] = "Frostsilver",
+    ["130775189710608"] = "Mithril",
+    ["130960029921594"] = "Pearl",
+    ["131007696995710"] = "Heartfire",
+    ["131092349742822"] = "Magnetite",
+    ["131442689380118"] = "Emberstone",
+    ["132134706705042"] = "Ruby",
+    ["132465859257747"] = "Ruby",
+    ["132488355221006"] = "Halcyon",
+    ["132794367684207"] = "Slag",
+    ["133210398261012"] = "Gold",
+    ["133389287012492"] = "Quartz",
+    ["134450719871493"] = "Silver",
+    ["134484242988034"] = "Nullstone",
+    ["134580480841996"] = "Krakenite",
+    ["134768678448792"] = "Orichalcum",
+    ["135533457820086"] = "Solarite",
+    ["135543109444542"] = "Hematite",
+    ["135577459184144"] = "Moonstone",
+    ["135670028816968"] = "Echostone",
+    ["135821556726284"] = "Seaglass",
+    ["135894924512238"] = "Darkmatter",
+    ["136071409020277"] = "Bluesteel",
+    ["136952910022340"] = "Diamond",
+    ["137163020538117"] = "Clay",
+    ["138067116482688"] = "Malachite",
+    ["138127284991063"] = "Flint",
+    ["139278945114284"] = "Peat",
+    ["139555158418407"] = "Bronze",
+    ["140486432736424"] = "Frostheart",
+    ["140684171903136"] = "Frostheart"
+}
+
+for _, oreName in pairs(ORE_TEXTURE_NAMES) do
+    enabledTypes[oreName] = true
+end
+
+local function normaliseAssetId(value)
+    if typeof(value) ~= "string" then
+        return nil
+    end
+
+    local digits = value:match("%d+")
+    return digits
+end
+
+local function getOreName(block)
+    if not block:IsA("BasePart") then
+        return nil
+    end
+
+    for _, descendant in ipairs(block:GetDescendants()) do
+        if descendant:IsA("Decal") or descendant:IsA("Texture") then
+            local textureId = normaliseAssetId(descendant.Texture)
+            local oreName = textureId and ORE_TEXTURE_NAMES[textureId]
+            if oreName then
+                return oreName
+            end
+        end
+    end
+
+    return nil
+end
+
+local function cacheBlock(block)
+    if block.Parent ~= MineBlocks or not block:IsA("BasePart") then
+        return
+    end
+
+    blockCache[block] = getOreName(block) or false
+end
+
+-- Populate gradually so the initial scan doesn't freeze the client.
+task.spawn(function()
+    local children = MineBlocks:GetChildren()
+
+    for index, block in ipairs(children) do
+        cacheBlock(block)
+
+        if index % 75 == 0 then
+            task.wait()
+        end
+    end
+
+    cacheReady = true
+    local oreCount, stoneCount = 0, 0
+    for _, oreName in pairs(blockCache) do
+        if oreName then
+            oreCount = oreCount + 1
+        else
+            stoneCount = stoneCount + 1
+        end
+    end
+    print("[Auto Miner] Block cache ready:", oreCount, "ores,", stoneCount, "stone")
+end)
+
+MineBlocks.ChildAdded:Connect(function(block)
+    -- Allow the game a moment to parent the ore's Decals before checking it.
+    task.delay(0.15, function()
+        if block.Parent == MineBlocks then
+            cacheBlock(block)
+        end
+    end)
+end)
+
+MineBlocks.ChildRemoved:Connect(function(block)
+    blockCache[block] = nil
+end)
+
+local function cellCoords(position)
+    return math.floor((position.X - ORIGIN.X) / BLOCK + GRID_CENTER),
+        math.floor((ORIGIN.Y - position.Y) / BLOCK),
+        math.floor((position.Z - ORIGIN.Z) / BLOCK + GRID_CENTER)
+end
+
+local function cellKey(x, y, z)
+    return x .. ":" .. y .. ":" .. z
+end
+
+local function clearCaveHighlights()
+    for _, highlight in ipairs(caveHighlights) do
+        if highlight then highlight:Destroy() end
+    end
+    table.clear(caveHighlights)
+end
+
+local function scanForCaves()
+    local root = getRoot()
+    if not root then return 0 end
+
+    local centerX, centerY, centerZ = cellCoords(root.Position)
+    local minX, maxX = centerX - CAVE_SCAN_XZ, centerX + CAVE_SCAN_XZ
+    local minY, maxY = centerY - CAVE_SCAN_Y, centerY + CAVE_SCAN_Y
+    local minZ, maxZ = centerZ - CAVE_SCAN_XZ, centerZ + CAVE_SCAN_XZ
+
+    -- Build an occupancy map from currently replicated MineBlocks.
+    local occupied = {}
+    for block in pairs(blockCache) do
+        if block.Parent == MineBlocks and block:IsA("BasePart") then
+            local x, y, z = cellCoords(block.Position)
+            if x >= minX and x <= maxX and y >= minY and y <= maxY
+                and z >= minZ and z <= maxZ then
+                occupied[cellKey(x, y, z)] = true
+            end
+        end
+    end
+
+    local directions = {
+        {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+    }
+
+    -- A normal tunnel is usually only one or two cells wide. Cells inside a
+    -- chamber have many adjacent empty cells. Detect those dense interior cells
+    -- instead of requiring the entire empty-space component to be enclosed.
+    local core = {}
+    for x = minX + 1, maxX - 1 do
+        for y = minY + 1, maxY - 1 do
+            for z = minZ + 1, maxZ - 1 do
+                local key = cellKey(x, y, z)
+                if not occupied[key] then
+                    local emptyNeighbors = 0
+                    for _, d in ipairs(directions) do
+                        if not occupied[cellKey(x + d[1], y + d[2], z + d[3])] then
+                            emptyNeighbors = emptyNeighbors + 1
+                        end
+                    end
+                    if emptyNeighbors >= CAVE_CORE_NEIGHBORS then
+                        core[key] = {x, y, z}
+                    end
+                end
+            end
+        end
+    end
+
+    -- Cluster neighbouring chamber-core cells. A narrow tunnel can connect
+    -- to the chamber, but it won't dominate the detected chamber bounds.
+    local visited = {}
+    local found = {}
+    for key, startCell in pairs(core) do
+        if not visited[key] then
+            local queue = {startCell}
+            visited[key] = true
+            local head, cells = 1, 0
+            local loX, hiX = startCell[1], startCell[1]
+            local loY, hiY = startCell[2], startCell[2]
+            local loZ, hiZ = startCell[3], startCell[3]
+
+            while head <= #queue do
+                local cell = queue[head]
+                head = head + 1
+                local x, y, z = cell[1], cell[2], cell[3]
+                cells = cells + 1
+                loX, hiX = math.min(loX, x), math.max(hiX, x)
+                loY, hiY = math.min(loY, y), math.max(hiY, y)
+                loZ, hiZ = math.min(loZ, z), math.max(hiZ, z)
+
+                for _, d in ipairs(directions) do
+                    local nx, ny, nz = x + d[1], y + d[2], z + d[3]
+                    local nextKey = cellKey(nx, ny, nz)
+                    if core[nextKey] and not visited[nextKey] then
+                        visited[nextKey] = true
+                        queue[#queue + 1] = core[nextKey]
+                    end
+                end
+            end
+
+            -- Reject thin linear clusters; a cave should have meaningful
+            -- extent in at least two dimensions.
+            local sx, sy, sz = hiX - loX + 1, hiY - loY + 1, hiZ - loZ + 1
+            local broadAxes = 0
+            if sx >= 3 then broadAxes = broadAxes + 1 end
+            if sy >= 3 then broadAxes = broadAxes + 1 end
+            if sz >= 3 then broadAxes = broadAxes + 1 end
+
+            if cells >= CAVE_MIN_CORE_CELLS and broadAxes >= 2 then
+                found[#found + 1] = {
+                    cells = cells,
+                    minX = math.max(minX, loX - 1), maxX = math.min(maxX, hiX + 1),
+                    minY = math.max(minY, loY - 1), maxY = math.min(maxY, hiY + 1),
+                    minZ = math.max(minZ, loZ - 1), maxZ = math.min(maxZ, hiZ + 1)
+                }
+            end
+        end
+    end
+
+    clearCaveHighlights()
+    for _, cave in ipairs(found) do
+        local part = Instance.new("Part")
+        part.Name = "CaveScannerMarker"
+        part.Anchored = true
+        part.CanCollide = false
+        part.CanTouch = false
+        part.CanQuery = false
+        -- Keep the marker faintly visible itself: Highlights can fail to render
+        -- reliably on a fully transparent (Transparency = 1) Adornee.
+        part.Transparency = 0.72
+        part.Color = Color3.fromRGB(40, 210, 255)
+        part.Material = Enum.Material.ForceField
+        part.Size = Vector3.new(
+            (cave.maxX - cave.minX + 1) * BLOCK,
+            (cave.maxY - cave.minY + 1) * BLOCK,
+            (cave.maxZ - cave.minZ + 1) * BLOCK
+        )
+        part.Position = Vector3.new(
+            ORIGIN.X + ((cave.minX + cave.maxX) / 2 - GRID_CENTER) * BLOCK,
+            ORIGIN.Y - ((cave.minY + cave.maxY) / 2) * BLOCK,
+            ORIGIN.Z + ((cave.minZ + cave.maxZ) / 2 - GRID_CENTER) * BLOCK
+        )
+        part.Parent = workspace
+
+        local highlight = Instance.new("Highlight")
+        highlight.Name = "CaveScannerHighlight"
+        highlight.Adornee = part
+        highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        highlight.FillColor = Color3.fromRGB(40, 210, 255)
+        highlight.FillTransparency = 0.68
+        highlight.OutlineColor = Color3.fromRGB(80, 230, 255)
+        highlight.OutlineTransparency = 0
+        highlight.Parent = workspace
+
+        caveHighlights[#caveHighlights + 1] = part
+        caveHighlights[#caveHighlights + 1] = highlight
+    end
+
+    return #found
+end
+
+local function startCaveScanner()
+    if caveScanEnabled then return end
+    caveScanEnabled = true
+    caveScanToken = caveScanToken + 1
+    local token = caveScanToken
+    caveButton.Text = "CAVES: ON"
+    caveButton.BackgroundColor3 = Color3.fromRGB(35, 112, 145)
+
+    task.spawn(function()
+        while caveScanEnabled and caveScanToken == token do
+            if not cacheReady then
+                status.Text = "Cave scanner: loading mine blocks..."
+            else
+                local ok, count = pcall(scanForCaves)
+                if not ok then
+                    warn("[Cave Scanner] Scan failed:", count)
+                    status.Text = "Cave scan error | see console"
+                else
+                    status.Text = string.format("Caves: %d | Mining: %s", count, running and "ON" or "OFF")
+                end
+            end
+            task.wait(CAVE_SCAN_INTERVAL)
+        end
+    end)
+end
+
+local function stopCaveScanner()
+    caveScanEnabled = false
+    caveScanToken = caveScanToken + 1
+    clearCaveHighlights()
+    caveButton.Text = "CAVES: OFF"
+    caveButton.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+end
+
+local function stopCurrentTarget()
+    if currentID ~= nil then
+        pcall(function()
+            Remote:FireServer("Mine Target", -1)
+        end)
+        currentID = nil
+    end
+end
+
+local function findBestBlock()
+    local root = getRoot()
+    if not root then
+        return nil
+    end
+
+    local nearestOre, nearestOreDistance
+    local nearestStone, nearestStoneDistance
+
+    local nearestOreName = nil
+
+    for block, oreName in pairs(blockCache) do
+        if block.Parent == MineBlocks then
+            local distance = (block.Position - root.Position).Magnitude
+
+            if distance <= SCAN_RADIUS then
+                if oreName then
+                    if enabledTypes[oreName]
+                        and (not nearestOreDistance or distance < nearestOreDistance) then
+                        nearestOre = block
+                        nearestOreDistance = distance
+                        nearestOreName = oreName
+                    end
+                elseif enabledTypes.Stone
+                    and (not nearestStoneDistance or distance < nearestStoneDistance) then
+                    nearestStone = block
+                    nearestStoneDistance = distance
+                end
+            end
+        else
+            blockCache[block] = nil
+        end
+    end
+
+    -- Enabled ores always take priority. Enabled stone is selected only
+    -- when no enabled ore is currently within the scan radius.
+    local selectedBlock = nearestOre or nearestStone
+    local selectedDistance = nearestOre and nearestOreDistance or nearestStoneDistance
+
+    if selectedBlock then
+        return selectedBlock, selectedDistance, getMiningID(selectedBlock.Position),
+            nearestOreName
+    end
+
+    return nil
+end
+
+-- UI
+local gui = Instance.new("ScreenGui")
+gui.Name = "MineBlocksAutoMiner"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+gui.Parent = PlayerGui
+
+local frame = Instance.new("Frame")
+frame.Name = "Main"
+frame.Size = UDim2.fromOffset(220, 112)
+frame.Position = UDim2.new(0.5, -110, 0.72, 0)
+frame.BackgroundColor3 = Color3.fromRGB(25, 27, 38)
+frame.BorderSizePixel = 0
+frame.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = frame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(66, 70, 89)
+stroke.Thickness = 1
+stroke.Parent = frame
+
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.Size = UDim2.new(1, -16, 0, 25)
+title.Position = UDim2.fromOffset(8, 5)
+title.BackgroundTransparency = 1
+title.Text = "AUTO MINER"
+title.TextColor3 = Color3.fromRGB(242, 243, 249)
+title.TextSize = 13
+title.Font = Enum.Font.GothamBold
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = frame
+
+local toggle = Instance.new("TextButton")
+toggle.Name = "Toggle"
+toggle.Size = UDim2.new(1, -16, 0, 30)
+toggle.Position = UDim2.fromOffset(8, 31)
+toggle.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+toggle.BorderSizePixel = 0
+toggle.Text = "MINING: OFF"
+toggle.TextColor3 = Color3.fromRGB(242, 243, 249)
+toggle.TextSize = 12
+toggle.Font = Enum.Font.GothamBold
+toggle.AutoButtonColor = true
+toggle.Parent = frame
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 6)
+toggleCorner.Parent = toggle
+
+
+caveButton = Instance.new("TextButton")
+caveButton.Name = "CaveScannerToggle"
+caveButton.Size = UDim2.new(1, -16, 0, 23)
+caveButton.Position = UDim2.fromOffset(8, 64)
+caveButton.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+caveButton.BorderSizePixel = 0
+caveButton.Text = "CAVES: OFF"
+caveButton.TextColor3 = Color3.fromRGB(242, 243, 249)
+caveButton.TextSize = 11
+caveButton.Font = Enum.Font.GothamBold
+caveButton.Parent = frame
+local caveButtonCorner = Instance.new("UICorner")
+caveButtonCorner.CornerRadius = UDim.new(0, 6)
+caveButtonCorner.Parent = caveButton
+caveButton.MouseButton1Click:Connect(function()
+    if caveScanEnabled then
+        stopCaveScanner()
+        status.Text = "Cave scanner off | Radius: " .. SCAN_RADIUS
+    else
+        startCaveScanner()
+    end
+end)
+
+local filtersButton = Instance.new("TextButton")
+filtersButton.Name = "Filters"
+filtersButton.Size = UDim2.fromOffset(66, 22)
+filtersButton.Position = UDim2.new(1, -74, 0, 5)
+filtersButton.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+filtersButton.BorderSizePixel = 0
+filtersButton.Text = "FILTERS"
+filtersButton.TextColor3 = Color3.fromRGB(242, 243, 249)
+filtersButton.TextSize = 10
+filtersButton.Font = Enum.Font.GothamBold
+filtersButton.Parent = frame
+local filtersButtonCorner = Instance.new("UICorner")
+filtersButtonCorner.CornerRadius = UDim.new(0, 5)
+filtersButtonCorner.Parent = filtersButton
+
+status = Instance.new("TextLabel")
+status.Name = "Status"
+status.Size = UDim2.new(1, -16, 0, 16)
+status.Position = UDim2.fromOffset(8, 91)
+status.BackgroundTransparency = 1
+status.Text = "Idle | Radius: " .. SCAN_RADIUS
+status.TextColor3 = Color3.fromRGB(184, 187, 202)
+status.TextSize = 10
+status.Font = Enum.Font.Gotham
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.Parent = frame
+
+-- Individual ore/stone filter panel.
+local filterFrame = Instance.new("Frame")
+filterFrame.Name = "OreFilters"
+filterFrame.Size = UDim2.fromOffset(220, 330)
+filterFrame.Position = UDim2.new(0, 0, 1, 8)
+filterFrame.BackgroundColor3 = Color3.fromRGB(25, 27, 38)
+filterFrame.BorderSizePixel = 0
+filterFrame.Visible = false
+filterFrame.Parent = frame
+local filterCorner = Instance.new("UICorner")
+filterCorner.CornerRadius = UDim.new(0, 8)
+filterCorner.Parent = filterFrame
+local filterStroke = Instance.new("UIStroke")
+filterStroke.Color = Color3.fromRGB(66, 70, 89)
+filterStroke.Thickness = 1
+filterStroke.Parent = filterFrame
+
+local filterTitle = Instance.new("TextLabel")
+filterTitle.Size = UDim2.new(1, -16, 0, 24)
+filterTitle.Position = UDim2.fromOffset(8, 5)
+filterTitle.BackgroundTransparency = 1
+filterTitle.Text = "MINE TARGETS"
+filterTitle.TextColor3 = Color3.fromRGB(242, 243, 249)
+filterTitle.TextSize = 12
+filterTitle.Font = Enum.Font.GothamBold
+filterTitle.TextXAlignment = Enum.TextXAlignment.Left
+filterTitle.Parent = filterFrame
+
+local filterActions = Instance.new("Frame")
+filterActions.Size = UDim2.new(1, -16, 0, 25)
+filterActions.Position = UDim2.fromOffset(8, 31)
+filterActions.BackgroundTransparency = 1
+filterActions.Parent = filterFrame
+
+local function makeActionButton(label, x, callback)
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.new(0.5, -3, 1, 0)
+    button.Position = UDim2.new(x, x == 0 and 0 or 6, 0, 0)
+    button.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+    button.BorderSizePixel = 0
+    button.Text = label
+    button.TextColor3 = Color3.fromRGB(242, 243, 249)
+    button.TextSize = 10
+    button.Font = Enum.Font.GothamBold
+    button.Parent = filterActions
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 5)
+    c.Parent = button
+    button.MouseButton1Click:Connect(callback)
+    return button
+end
+
+local list = Instance.new("ScrollingFrame")
+list.Name = "TargetList"
+list.Size = UDim2.new(1, -16, 1, -67)
+list.Position = UDim2.fromOffset(8, 62)
+list.BackgroundColor3 = Color3.fromRGB(19, 21, 30)
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 5
+list.CanvasSize = UDim2.fromOffset(0, 0)
+list.Parent = filterFrame
+local listCorner = Instance.new("UICorner")
+listCorner.CornerRadius = UDim.new(0, 5)
+listCorner.Parent = list
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 4)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = list
+local listPadding = Instance.new("UIPadding")
+listPadding.PaddingTop = UDim.new(0, 6)
+listPadding.PaddingBottom = UDim.new(0, 6)
+listPadding.PaddingLeft = UDim.new(0, 6)
+listPadding.PaddingRight = UDim.new(0, 6)
+listPadding.Parent = list
+
+local filterButtons = {}
+local function refreshFilterButton(name)
+    local button = filterButtons[name]
+    if not button then return end
+    local enabled = enabledTypes[name]
+    button.Text = (enabled and "[ON]  " or "[OFF] ") .. name
+    button.TextColor3 = enabled and Color3.fromRGB(150, 235, 180) or Color3.fromRGB(170, 173, 188)
+    button.BackgroundColor3 = enabled and Color3.fromRGB(39, 57, 51) or Color3.fromRGB(42, 44, 56)
+end
+
+local typeNames = { "Stone" }
+local seenNames = {}
+for _, oreName in pairs(ORE_TEXTURE_NAMES) do
+    if not seenNames[oreName] then
+        seenNames[oreName] = true
+        table.insert(typeNames, oreName)
+    end
+end
+table.sort(typeNames, function(a, b)
+    if a == "Stone" then return true end
+    if b == "Stone" then return false end
+    return a < b
+end)
+
+for index, name in ipairs(typeNames) do
+    local button = Instance.new("TextButton")
+    button.Name = name .. "Filter"
+    button.Size = UDim2.new(1, -2, 0, 25)
+    button.BackgroundColor3 = Color3.fromRGB(39, 57, 51)
+    button.BorderSizePixel = 0
+    button.TextXAlignment = Enum.TextXAlignment.Left
+    button.TextSize = 11
+    button.Font = Enum.Font.GothamMedium
+    button.LayoutOrder = index
+    button.Parent = list
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 4)
+    c.Parent = button
+    filterButtons[name] = button
+    refreshFilterButton(name)
+    button.MouseButton1Click:Connect(function()
+        enabledTypes[name] = not enabledTypes[name]
+        refreshFilterButton(name)
+        if running then
+            stopCurrentTarget()
+        end
+    end)
+end
+
+makeActionButton("ALL ON", 0, function()
+    for _, name in ipairs(typeNames) do
+        enabledTypes[name] = true
+        refreshFilterButton(name)
+    end
+    if running then stopCurrentTarget() end
+end)
+makeActionButton("ALL OFF", 0.5, function()
+    for _, name in ipairs(typeNames) do
+        enabledTypes[name] = false
+        refreshFilterButton(name)
+    end
+    if running then stopCurrentTarget() end
+end)
+
+listLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    list.CanvasSize = UDim2.fromOffset(0, listLayout.AbsoluteContentSize.Y + 12)
+end)
+filtersButton.MouseButton1Click:Connect(function()
+    filterFrame.Visible = not filterFrame.Visible
+    filtersButton.Text = filterFrame.Visible and "CLOSE" or "FILTERS"
+end)
+
+-- Make the panel draggable.
+local dragging = false
+local dragInput = nil
+local dragStart = nil
+local startPosition = nil
+
+title.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPosition = frame.Position
+
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+title.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and input == dragInput then
+        local delta = input.Position - dragStart
+        frame.Position = UDim2.new(
+            startPosition.X.Scale,
+            startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale,
+            startPosition.Y.Offset + delta.Y
+        )
+    end
+end)
+
+local function setUIState()
+    if running then
+        toggle.Text = "MINING: ON"
+        toggle.BackgroundColor3 = Color3.fromRGB(45, 132, 91)
+    else
+        toggle.Text = "MINING: OFF"
+        toggle.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+        status.Text = "Idle | Radius: " .. SCAN_RADIUS
+    end
+end
+
+local function stopMining()
+    running = false
+    workerToken = workerToken + 1
+    stopCurrentTarget()
+    setUIState()
+end
+
+local function startMining()
+    if running then
+        return
+    end
+
+    running = true
+    workerToken = workerToken + 1
+    local myToken = workerToken
+    setUIState()
+    status.Text = "Searching for nearby ores..."
+
+    task.spawn(function()
+        while running and workerToken == myToken do
+            local block, distance, id, oreName = findBestBlock()
+
+            if not block then
+                stopCurrentTarget()
+                status.Text = "No blocks nearby | Radius: " .. SCAN_RADIUS
+                task.wait(EMPTY_SCAN_INTERVAL)
+            else
+                -- Select the nearest ore, then re-scan every mining interval.
+                -- If another ore becomes closer (or the player moves), switch
+                -- immediately instead of staying locked to the old target.
+                if currentID ~= id then
+                    stopCurrentTarget()
+                    task.wait(TARGET_SWITCH_DELAY)
+
+                    if not running or workerToken ~= myToken then
+                        break
+                    end
+
+                    currentID = id
+                end
+
+                status.Text = string.format(
+                    "%s | %.1f studs | ID %d",
+                    oreName or "Rock",
+                    distance,
+                    id
+                )
+
+                local ok, err = pcall(function()
+                    Remote:FireServer("Mine Target", currentID)
+                end)
+
+                if not ok then
+                    warn("[Auto Miner] Remote error:", err)
+                    stopCurrentTarget()
+                    task.wait(EMPTY_SCAN_INTERVAL)
+                else
+                    -- Return to the outer loop after each hit. This refreshes
+                    -- the nearest-ore choice every 0.25 seconds.
+                    task.wait(MINE_INTERVAL)
+                end
+            end
+        end
+
+        stopCurrentTarget()
+
+        if workerToken == myToken then
+            running = false
+            setUIState()
+        end
+    end)
+end
+
+toggle.MouseButton1Click:Connect(function()
+    if running then
+        stopMining()
+    else
+        startMining()
+    end
+end)
+
+gui.Destroying:Connect(function()
+    stopMining()
+    stopCaveScanner()
+end)
+
+setUIState()
+print("[Auto Miner] Loaded successfully. Use the on-screen buttons to toggle mining and cave scanning.")
