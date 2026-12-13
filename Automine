@@ -916,7 +916,7 @@ local function startMining()
                 -- immediately instead of staying locked to the old target.
                 if currentID ~= id then
                     stopCurrentTarget()
-                    task.wait(TARGET_SWITCH_DELAY)
+                    --task.wait(TARGET_SWITCH_DELAY)
 
                     if not running or workerToken ~= myToken then
                         break
@@ -941,8 +941,6 @@ local function startMining()
                     stopCurrentTarget()
                     task.wait(EMPTY_SCAN_INTERVAL)
                 else
-                    -- Return to the outer loop after each hit. This refreshes
-                    -- the nearest-ore choice every 0.25 seconds.
                     task.wait(MINE_INTERVAL)
                 end
             end
