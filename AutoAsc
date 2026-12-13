@@ -1,3 +1,5 @@
+--V1.0.6
+
 _G.TargetRarity = ""
 _G.TargetQuality = ""
 _G.TargetMold = ""
@@ -13,17 +15,17 @@ _G.SwordAscendingOrder = "Lowest" -- Lowest or Highest first
 
 _G.UIScale = 1
 
-_G.RarityEnabled = true
-_G.QualityEnabled = true
-_G.MoldEnabled = true
+_G.RarityEnabled = false
+_G.QualityEnabled = false
+_G.MoldEnabled = false
 _G.ClassEnabled = false
 _G.EnchantEnabled = false
 _G.LevelEnabled = false
 
-_G.ProgressiveMode = true
-_G.AscenderEnabled = true
-_G.TranscendEnabled = true
-_G.OmniscenderEnabled = true
+_G.ProgressiveMode = false
+_G.AscenderEnabled = false
+_G.TranscendEnabled = false
+_G.OmniscenderEnabled = false
 
 _G.Order = {
 	"Rarity",
@@ -331,6 +333,10 @@ local LastAscendDataByType = {}
 local WebhookMessages = {}
 local WebhookSwordData = {}
 local PlrStats = Rep.Stats:WaitForChild(plr.Name)
+local OwnedSwordsFolder = workspace:WaitForChild("OwnSwords")
+	:WaitForChild(plr.Name)
+	:WaitForChild("Anchor")
+	:WaitForChild("Swords")
 local Paper = Rep:WaitForChild("Paper")
 local Remotes = Paper:WaitForChild("Remotes")
 local RemoteFunction = Remotes:WaitForChild("__remotefunction")
@@ -1340,6 +1346,23 @@ local function SortSwordsByValue(swords, getValue)
 	return swords
 end
 
+-- A sword can briefly remain visible in Bank while the machine folders
+-- replicate its new location. Never let another worker select a sword that
+-- is already inside any processing machine.
+local function IsSwordInAnyMachine(swordName)
+	for _, machineName in ipairs({"Ascender", "Transcender", "Omniscender"}) do
+		local machine = PlrStats:FindFirstChild(machineName)
+		if machine and machine:FindFirstChild(swordName) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Workers may process different swords in different machines simultaneously.
+-- IsSwordInAnyMachine() prevents selecting a sword already in a machine, while
+-- WithMovementLock() only serializes shared character movement/teleport actions.
+
 local function GetBankSwordsThatNeedAscending(targetNumber, getValue)
 	local swords = {}
 
@@ -1350,7 +1373,7 @@ local function GetBankSwordsThatNeedAscending(targetNumber, getValue)
 	for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
 		local value = getValue(sword)
 
-		if value and value < targetNumber then
+		if value and value < targetNumber and not IsSwordInAnyMachine(sword.Name) then
 			table.insert(swords, sword)
 		end
 	end
@@ -1446,7 +1469,7 @@ local function InsertSwordIntoTranscender(targetSword)
 			swordObj.Main.CFrame + Vector3.new(0, 6, 0)
 
 		task.wait(LagPreventionTimeToPickupSwords)
-	until PlrStats.Swords:FindFirstChild(targetSword.Name)
+	until OwnedSwordsFolder:FindFirstChild(targetSword.Name)
 
 	TP("Transcender")
 	DropSword(targetSword.Name)
@@ -1545,6 +1568,9 @@ end
 local function GetOmniBankSwordsThatNeedUpgrading()
     local result = {}
     for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
+        if IsSwordInAnyMachine(sword.Name) then
+            continue
+        end
         local model = GetOmniModel(sword)
         if model then
             for _, trait in ipairs(OmniTraits) do
@@ -1605,7 +1631,7 @@ local function InsertSwordIntoOmniscender(targetSword)
     repeat
         plr.Character.HumanoidRootPart.CFrame = swordObj.Main.CFrame + Vector3.new(0, 6, 0)
         task.wait(LagPreventionTimeToPickupSwords)
-    until PlrStats.Swords:FindFirstChild(targetSword.Name) or not AscendOmniscender
+    until OwnedSwordsFolder:FindFirstChild(targetSword.Name) or not AscendOmniscender
 
     if not AscendOmniscender then return false end
     TP("Omniscender")
@@ -1895,7 +1921,7 @@ local function GetTranscendBankSwordsThatNeedAscending()
 	local swords = {}
 
 	for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
-		if SwordNeedsTranscending(sword) then
+		if not IsSwordInAnyMachine(sword.Name) and SwordNeedsTranscending(sword) then
 			table.insert(swords, sword)
 		end
 	end
@@ -1973,7 +1999,7 @@ local function InsertSword(targetSword)
 		plr.Character.HumanoidRootPart.CFrame =
 			swordObj.Main.CFrame + Vector3.new(0, 6, 0)
 		task.wait(LagPreventionTimeToPickupSwords)
-	until PlrStats.Swords:FindFirstChild(targetSword.Name) or not enabled
+	until OwnedSwordsFolder:FindFirstChild(targetSword.Name) or not enabled
     if not enabled then return false end
 	TP("Ascender")
 	DropSword(targetSword.Name)
