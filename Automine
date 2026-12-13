@@ -1,3 +1,7 @@
+--[[
+    V1.0.6
+]]
+
 print("[Auto Miner] Script started; setting up...")
 
 local Players = game:GetService("Players")
@@ -23,9 +27,9 @@ print("[Auto Miner] Services found; loading ore textures...")
 
 -- Settings
 local SCAN_RADIUS = 26 -- game module defines mining reach as 26 studs
-local MINE_INTERVAL = 0
+local MINE_INTERVAL = 0.25
 local EMPTY_SCAN_INTERVAL = 0.35
-local TARGET_SWITCH_DELAY = 0
+local TARGET_SWITCH_DELAY = 0.1
 
 -- Exact grid constants from the game's Mining module
 local WIDTH = 1024
@@ -35,7 +39,16 @@ local GRID_CENTER = 511.5 -- exact u7 value from the game's ENTRY/HALF calculati
 
 local running = false
 local currentID = nil
+local currentTargetBlock = nil
+local currentTargetOreName = nil
+local currentTargetInventoryBefore = nil
 local workerToken = 0
+
+-- Session-only totals: incremented only when the Auto Miner's current target is removed.
+local autoMinedCounts = {}
+local autoMinedTotal = 0
+local refreshCounterDisplay -- assigned after the counter UI is created
+local ensureCountRow
 
 -- Cave scanner: looks for dense 3D pockets of empty cells, allowing them to
 -- connect to a narrow mined tunnel. This remains a client-side heuristic.
@@ -329,7 +342,55 @@ MineBlocks.ChildAdded:Connect(function(block)
     end)
 end)
 
+local function readHudOreCount(oreName)
+    local hud = PlayerGui:FindFirstChild("CornerHud")
+    local bag = hud and hud:FindFirstChild("Bag")
+    local grid = bag and bag:FindFirstChild("Grid")
+    local oreFrame = grid and grid:FindFirstChild(string.lower(oreName))
+    local countLabel = oreFrame and oreFrame:FindFirstChild("Count")
+    if not countLabel or not countLabel:IsA("TextLabel") then return nil end
+    local raw = countLabel.Text:gsub(",", "")
+    local number = tonumber(raw:match("[%d%.]+"))
+    if not number then return nil end
+    local suffix = raw:upper():match("([KMB])")
+    if suffix == "K" then number = number * 1e3
+    elseif suffix == "M" then number = number * 1e6
+    elseif suffix == "B" then number = number * 1e9 end
+    return math.floor(number + 0.5)
+end
+
+local function beginTargetYieldSnapshot(oreName)
+    if not oreName then return nil end
+    return readHudOreCount(oreName)
+end
+
 MineBlocks.ChildRemoved:Connect(function(block)
+    -- Only count the exact block selected by this Auto Miner instance.
+    if running and currentTargetBlock == block then
+        local minedType = currentTargetOreName or "Stone"
+        local beforeCount = currentTargetInventoryBefore
+        currentTargetBlock, currentTargetOreName, currentTargetInventoryBefore = nil, nil, nil
+        task.spawn(function()
+            local gained = 1 -- Stone has no ore tile in CornerHud.
+            if minedType ~= "Stone" and beforeCount ~= nil then
+                local afterCount = readHudOreCount(minedType)
+                for _ = 1, 20 do
+                    if afterCount and afterCount > beforeCount then break end
+                    task.wait(0.15)
+                    afterCount = readHudOreCount(minedType)
+                end
+                gained = afterCount and math.max(0, afterCount - beforeCount) or 0
+            end
+            if gained > 0 then
+                autoMinedCounts[minedType] = (autoMinedCounts[minedType] or 0) + gained
+                autoMinedTotal = autoMinedTotal + gained
+                if refreshCounterDisplay then refreshCounterDisplay() end
+                print(string.format("[Auto Miner] Yield: %s +%d | Session total: %d", minedType, gained, autoMinedTotal))
+            else
+                warn("[Auto Miner] Could not confirm HUD yield for " .. minedType .. "; no estimated yield added.")
+            end
+        end)
+    end
     blockCache[block] = nil
 end)
 
@@ -532,6 +593,9 @@ local function stopCurrentTarget()
         end)
         currentID = nil
     end
+    currentTargetBlock = nil
+    currentTargetOreName = nil
+    currentTargetInventoryBefore = nil
 end
 
 local function findBestBlock()
@@ -582,6 +646,8 @@ local function findBestBlock()
 end
 
 -- UI
+local filterFrame -- forward declaration for the counts-panel toggle
+local filtersButton
 local gui = Instance.new("ScreenGui")
 gui.Name = "MineBlocksAutoMiner"
 gui.ResetOnSpawn = false
@@ -591,7 +657,7 @@ gui.Parent = PlayerGui
 
 local frame = Instance.new("Frame")
 frame.Name = "Main"
-frame.Size = UDim2.fromOffset(220, 112)
+frame.Size = UDim2.fromOffset(220, 140)
 frame.Position = UDim2.new(0.5, -110, 0.72, 0)
 frame.BackgroundColor3 = Color3.fromRGB(25, 27, 38)
 frame.BorderSizePixel = 0
@@ -659,7 +725,7 @@ caveButton.MouseButton1Click:Connect(function()
     end
 end)
 
-local filtersButton = Instance.new("TextButton")
+filtersButton = Instance.new("TextButton")
 filtersButton.Name = "Filters"
 filtersButton.Size = UDim2.fromOffset(66, 22)
 filtersButton.Position = UDim2.new(1, -74, 0, 5)
@@ -670,6 +736,135 @@ filtersButton.TextColor3 = Color3.fromRGB(242, 243, 249)
 filtersButton.TextSize = 10
 filtersButton.Font = Enum.Font.GothamBold
 filtersButton.Parent = frame
+local countsButton = Instance.new("TextButton")
+countsButton.Name = "AutoMinedCountsToggle"
+countsButton.Size = UDim2.new(1, -16, 0, 22)
+countsButton.Position = UDim2.fromOffset(8, 91)
+countsButton.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+countsButton.BorderSizePixel = 0
+countsButton.Text = "COUNTS"
+countsButton.TextColor3 = Color3.fromRGB(242, 243, 249)
+countsButton.TextSize = 10
+countsButton.Font = Enum.Font.GothamBold
+countsButton.Parent = frame
+local countsButtonCorner = Instance.new("UICorner")
+countsButtonCorner.CornerRadius = UDim.new(0, 5)
+countsButtonCorner.Parent = countsButton
+
+local countsFrame = Instance.new("Frame")
+countsFrame.Name = "AutoMinedCounts"
+countsFrame.Size = UDim2.fromOffset(220, 280)
+countsFrame.Position = UDim2.new(0, 0, 1, 8)
+countsFrame.BackgroundColor3 = Color3.fromRGB(25, 27, 38)
+countsFrame.BorderSizePixel = 0
+countsFrame.Visible = false
+countsFrame.Parent = frame
+local countsCorner = Instance.new("UICorner")
+countsCorner.CornerRadius = UDim.new(0, 8)
+countsCorner.Parent = countsFrame
+local countsStroke = Instance.new("UIStroke")
+countsStroke.Color = Color3.fromRGB(66, 70, 89)
+countsStroke.Thickness = 1
+countsStroke.Parent = countsFrame
+local countsTitle = Instance.new("TextLabel")
+countsTitle.Size = UDim2.new(1, -16, 0, 24)
+countsTitle.Position = UDim2.fromOffset(8, 5)
+countsTitle.BackgroundTransparency = 1
+countsTitle.Text = "AUTO-MINED ORES"
+countsTitle.TextColor3 = Color3.fromRGB(242, 243, 249)
+countsTitle.TextSize = 11
+countsTitle.Font = Enum.Font.GothamBold
+countsTitle.TextXAlignment = Enum.TextXAlignment.Left
+countsTitle.Parent = countsFrame
+local totalLabel = Instance.new("TextLabel")
+totalLabel.Size = UDim2.new(1, -16, 0, 20)
+totalLabel.Position = UDim2.fromOffset(8, 29)
+totalLabel.BackgroundTransparency = 1
+totalLabel.Text = "Total mined by Auto Miner: 0"
+totalLabel.TextColor3 = Color3.fromRGB(150, 235, 180)
+totalLabel.TextSize = 11
+totalLabel.Font = Enum.Font.GothamBold
+totalLabel.TextXAlignment = Enum.TextXAlignment.Left
+totalLabel.Parent = countsFrame
+local countsList = Instance.new("ScrollingFrame")
+countsList.Name = "CountsList"
+countsList.Size = UDim2.new(1, -16, 1, -58)
+countsList.Position = UDim2.fromOffset(8, 52)
+countsList.BackgroundTransparency = 1
+countsList.BorderSizePixel = 0
+countsList.ScrollBarThickness = 4
+countsList.CanvasSize = UDim2.new()
+countsList.Parent = countsFrame
+local countsLayout = Instance.new("UIListLayout")
+countsLayout.Padding = UDim.new(0, 2)
+countsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+countsLayout.Parent = countsList
+local countLabels = {}
+
+refreshCounterDisplay = function()
+    totalLabel.Text = "Total yield from Auto Miner: " .. autoMinedTotal
+
+    -- Sort currently collected ores by yield, highest first.
+    local sortedOres = {}
+    for oreName, amount in pairs(autoMinedCounts) do
+        if amount > 0 then
+            sortedOres[#sortedOres + 1] = { Name = oreName, Amount = amount }
+        end
+    end
+    table.sort(sortedOres, function(a, b)
+        if a.Amount == b.Amount then
+            return a.Name < b.Name
+        end
+        return a.Amount > b.Amount
+    end)
+
+    for index, entry in ipairs(sortedOres) do
+        local rowData = ensureCountRow(entry.Name)
+        rowData.Row.LayoutOrder = index
+        rowData.NameLabel.RichText = true
+        rowData.NameLabel.Text = string.format(
+            '%s: <font color="#55DD88">%s</font>',
+            entry.Name,
+            entry.Amount
+        )
+        rowData.AmountLabel.Text = ""
+        rowData.Row.Visible = true
+    end
+
+    for oreName, rowData in pairs(countLabels) do
+        if (autoMinedCounts[oreName] or 0) <= 0 then
+            rowData.Row.Visible = false
+        end
+    end
+end
+
+local resetCountsButton = Instance.new("TextButton")
+resetCountsButton.Size = UDim2.fromOffset(54, 20)
+resetCountsButton.Position = UDim2.new(1, -62, 0, 5)
+resetCountsButton.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+resetCountsButton.BorderSizePixel = 0
+resetCountsButton.Text = "RESET"
+resetCountsButton.TextColor3 = Color3.fromRGB(242, 243, 249)
+resetCountsButton.TextSize = 9
+resetCountsButton.Font = Enum.Font.GothamBold
+resetCountsButton.Parent = countsFrame
+local resetCountsCorner = Instance.new("UICorner")
+resetCountsCorner.CornerRadius = UDim.new(0, 4)
+resetCountsCorner.Parent = resetCountsButton
+resetCountsButton.MouseButton1Click:Connect(function()
+    autoMinedTotal = 0
+    for name in pairs(autoMinedCounts) do autoMinedCounts[name] = 0 end
+    refreshCounterDisplay()
+end)
+
+countsButton.MouseButton1Click:Connect(function()
+    countsFrame.Visible = not countsFrame.Visible
+    countsButton.Text = countsFrame.Visible and "CLOSE" or "COUNTS"
+    if countsFrame.Visible then
+        filterFrame.Visible = false
+        filtersButton.Text = "FILTERS"
+    end
+end)
 local filtersButtonCorner = Instance.new("UICorner")
 filtersButtonCorner.CornerRadius = UDim.new(0, 5)
 filtersButtonCorner.Parent = filtersButton
@@ -677,7 +872,7 @@ filtersButtonCorner.Parent = filtersButton
 status = Instance.new("TextLabel")
 status.Name = "Status"
 status.Size = UDim2.new(1, -16, 0, 16)
-status.Position = UDim2.fromOffset(8, 91)
+status.Position = UDim2.fromOffset(8, 117)
 status.BackgroundTransparency = 1
 status.Text = "Idle | Radius: " .. SCAN_RADIUS
 status.TextColor3 = Color3.fromRGB(184, 187, 202)
@@ -687,7 +882,7 @@ status.TextXAlignment = Enum.TextXAlignment.Left
 status.Parent = frame
 
 -- Individual ore/stone filter panel.
-local filterFrame = Instance.new("Frame")
+filterFrame = Instance.new("Frame")
 filterFrame.Name = "OreFilters"
 filterFrame.Size = UDim2.fromOffset(220, 330)
 filterFrame.Position = UDim2.new(0, 0, 1, 8)
@@ -738,10 +933,28 @@ local function makeActionButton(label, x, callback)
     return button
 end
 
+local filterSearch = Instance.new("TextBox")
+filterSearch.Name = "FilterSearch"
+filterSearch.Size = UDim2.new(1, -16, 0, 28)
+filterSearch.Position = UDim2.fromOffset(8, 64)
+filterSearch.BackgroundColor3 = Color3.fromRGB(19, 21, 30)
+filterSearch.BorderSizePixel = 0
+filterSearch.PlaceholderText = "Search ores..."
+filterSearch.Text = ""
+filterSearch.ClearTextOnFocus = false
+filterSearch.TextColor3 = Color3.fromRGB(242, 243, 249)
+filterSearch.PlaceholderColor3 = Color3.fromRGB(130, 134, 150)
+filterSearch.TextSize = 11
+filterSearch.Font = Enum.Font.Gotham
+filterSearch.Parent = filterFrame
+local searchCorner = Instance.new("UICorner")
+searchCorner.CornerRadius = UDim.new(0, 5)
+searchCorner.Parent = filterSearch
+
 local list = Instance.new("ScrollingFrame")
 list.Name = "TargetList"
-list.Size = UDim2.new(1, -16, 1, -67)
-list.Position = UDim2.fromOffset(8, 62)
+list.Size = UDim2.new(1, -16, 1, -103)
+list.Position = UDim2.fromOffset(8, 98)
 list.BackgroundColor3 = Color3.fromRGB(19, 21, 30)
 list.BorderSizePixel = 0
 list.ScrollBarThickness = 5
@@ -785,6 +998,55 @@ table.sort(typeNames, function(a, b)
     return a < b
 end)
 
+-- Counter rows are created lazily, only when that ore has actually been yielded.
+ensureCountRow = function(name)
+    if countLabels[name] then return countLabels[name] end
+
+    local row = Instance.new("Frame")
+    row.Name = name .. "CountRow"
+    row.Size = UDim2.new(1, -4, 0, 24)
+    row.BackgroundTransparency = 1
+    row.Parent = countsList
+
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Name = "NameLabel"
+    nameLabel.Size = UDim2.new(0.75, -4, 1, 0)
+    nameLabel.Position = UDim2.fromOffset(0, 0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.TextColor3 = Color3.fromRGB(225, 228, 239)
+    nameLabel.TextSize = 14
+    nameLabel.Font = Enum.Font.GothamMedium
+    nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+    nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    nameLabel.Parent = row
+
+    local amountLabel = Instance.new("TextLabel")
+    amountLabel.Name = "AmountLabel"
+    amountLabel.Size = UDim2.new(0.25, 0, 1, 0)
+    amountLabel.Position = UDim2.new(0.75, 0, 0, 0)
+    amountLabel.BackgroundTransparency = 1
+    amountLabel.TextColor3 = Color3.fromRGB(150, 235, 180)
+    amountLabel.TextSize = 14
+    amountLabel.Font = Enum.Font.GothamBold
+    amountLabel.TextXAlignment = Enum.TextXAlignment.Right
+    amountLabel.Parent = row
+
+    -- Store child references in a Lua table; Roblox Instances cannot have
+    -- arbitrary custom properties assigned to them.
+    local rowData = {
+        Row = row,
+        NameLabel = nameLabel,
+        AmountLabel = amountLabel,
+    }
+    countLabels[name] = rowData
+    return rowData
+end
+
+countsLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    countsList.CanvasSize = UDim2.fromOffset(0, countsLayout.AbsoluteContentSize.Y + 4)
+end)
+refreshCounterDisplay()
+
 for index, name in ipairs(typeNames) do
     local button = Instance.new("TextButton")
     button.Name = name .. "Filter"
@@ -809,6 +1071,13 @@ for index, name in ipairs(typeNames) do
         end
     end)
 end
+
+filterSearch:GetPropertyChangedSignal("Text"):Connect(function()
+    local query = string.lower(filterSearch.Text)
+    for ore, filterButton in pairs(filterButtons) do
+        filterButton.Visible = query == "" or string.find(string.lower(ore), query, 1, true) ~= nil
+    end
+end)
 
 makeActionButton("ALL ON", 0, function()
     for _, name in ipairs(typeNames) do
@@ -916,14 +1185,18 @@ local function startMining()
                 -- immediately instead of staying locked to the old target.
                 if currentID ~= id then
                     stopCurrentTarget()
-                    --task.wait(TARGET_SWITCH_DELAY)
+                    task.wait()
 
                     if not running or workerToken ~= myToken then
                         break
                     end
 
                     currentID = id
+                    currentTargetInventoryBefore = beginTargetYieldSnapshot(oreName)
                 end
+
+                currentTargetBlock = block
+                currentTargetOreName = oreName
 
                 status.Text = string.format(
                     "%s | %.1f studs | ID %d",
@@ -941,7 +1214,9 @@ local function startMining()
                     stopCurrentTarget()
                     task.wait(EMPTY_SCAN_INTERVAL)
                 else
-                    task.wait(MINE_INTERVAL)
+                    -- Return to the outer loop after each hit. This refreshes
+                    -- the nearest-ore choice every 0.25 seconds.
+                    task.wait()
                 end
             end
         end
