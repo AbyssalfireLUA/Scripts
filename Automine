@@ -1,5 +1,5 @@
 --[[
-    V1.0.7
+    v1.1.0
 ]]
 
 print("[Auto Miner] Script started; setting up...")
@@ -407,6 +407,17 @@ local function cancelAutoMinedOreReservation(oreName)
     end
 end
 
+-- Confirm that a reserved ore target was actually removed. The reservation
+-- was normally created when the target was selected, so do not double-count it.
+local function registerAutoMinedOre(oreName, alreadyReserved)
+    if not oreName then return end
+    local tracker = getYieldTracker(oreName)
+    if not alreadyReserved then
+        reserveAutoMinedOre(oreName)
+    end
+    tracker.settleUntil = math.max(tracker.settleUntil or 0, os.clock() + 0.65)
+end
+
 -- Reconcile HUD changes independently of the mining loop. This allows several
 -- breaks to be pending at once and captures batched inventory updates.
 task.spawn(function()
@@ -450,6 +461,7 @@ MineBlocks.ChildRemoved:Connect(function(block)
     -- Only queue a yield when the exact current Auto Miner target disappears.
     if running and currentTargetBlock == block then
         local minedType = currentTargetOreName or "Stone"
+        local hadYieldReservation = currentTargetYieldReserved
         currentTargetBlock, currentTargetOreName, currentTargetInventoryBefore = nil, nil, nil
         currentTargetYieldReserved = false
         if minedType == "Stone" then
@@ -457,7 +469,7 @@ MineBlocks.ChildRemoved:Connect(function(block)
             autoMinedTotal = autoMinedTotal + 1
             if refreshCounterDisplay then refreshCounterDisplay() end
         else
-            registerAutoMinedOre(minedType)
+            registerAutoMinedOre(minedType, hadYieldReservation)
         end
     end
     blockCache[block] = nil
