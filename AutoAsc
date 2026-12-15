@@ -1,5 +1,4 @@
---V1.0.6
-
+--V1.0.7
 _G.TargetRarity = ""
 _G.TargetQuality = ""
 _G.TargetMold = ""
@@ -120,7 +119,7 @@ end
 --/////////////////////////////--
 
 
--- Added Weather Luck Requirements for transcender
+-- Minimum weather luck gates Omniscender processing only; Transcender is unrestricted.
 
 
 --V1.3
@@ -1656,6 +1655,11 @@ local function BankOmniscenderSword()
     return true
 end
 
+local function IsOmniWeatherAllowed()
+    local weatherValue = game:GetService("ReplicatedStorage").Values.Lucks.Detailed.WeatherLuck.Value
+    return tonumber(weatherValue) ~= nil and tonumber(weatherValue) >= (tonumber(MinWeather) or 0)
+end
+
 local function RollOmniTrait(sword, trait, targetTier)
     local model = GetOmniModel(sword)
     if not model then return false end
@@ -1695,6 +1699,13 @@ local function RollOmniTrait(sword, trait, targetTier)
     -- the next trait. This avoids the game ejecting the sword when the
     -- selected trait has just reached its requested target.
     while AscendOmniscender do
+        -- Re-check continuously: weather can fall while a trait is rolling.
+        if not IsOmniWeatherAllowed() then
+            CleanupMode()
+            warn("Omniscender paused: weather luck fell below Min Weather.")
+            return false
+        end
+
         model = GetOmniModel(sword)
         if not model then
             CleanupMode()
@@ -1783,6 +1794,11 @@ local function ProcessOmniscenderSword(sword)
     local maxPasses = 12
     for pass = 1, maxPasses do
         if not AscendOmniscender then break end
+        if not IsOmniWeatherAllowed() then
+            RemoteEvent:FireServer("Set Omniscender Mode", "")
+            warn("Omniscender paused: weather luck is below Min Weather. Sword left in the machine.")
+            return false
+        end
 
         local complete = AreOmniTargetsMet(currentSword)
         if complete then
@@ -1794,6 +1810,11 @@ local function ProcessOmniscenderSword(sword)
         local progressThisPass = false
         for _, trait in ipairs(OmniTraits) do
             if not AscendOmniscender then break end
+            if not IsOmniWeatherAllowed() then
+                RemoteEvent:FireServer("Set Omniscender Mode", "")
+                warn("Omniscender paused: weather luck is below Min Weather. Sword left in the machine.")
+                return false
+            end
 
             local requestedTier = ParseOmniTarget(OmniTargets[trait.Key])
             local model = GetOmniModel(currentSword)
@@ -1835,6 +1856,11 @@ end
 
 local function RunOmniscender()
     if not AscendOmniscender then return false end
+    -- Min Weather applies to the Omniscender, not the Transcender.
+    -- Pause Omniscender work while current weather luck is below the threshold.
+    if not IsOmniWeatherAllowed() then
+        return false
+    end
     local currentSword = GetCurrentOmniscenderSword()
     if currentSword then
         return ProcessOmniscenderSword(currentSword)
@@ -1951,9 +1977,6 @@ local function TranscendEnchant(enchantName)
             return false
         end
         if IsEnchantAtOrAboveTarget(GetEnchantValueFromInfo(info, enchantName)) then
-            break
-        end
-        if game:GetService("ReplicatedStorage").Values.Lucks.Detailed.WeatherLuck.Value < MinWeather then
             break
         end
     end
@@ -2200,15 +2223,6 @@ local function RunTranscender()
 	if not AscendTranscend then
 		return false
 	end
-	if game:GetService("ReplicatedStorage").Values.Lucks.Detailed.WeatherLuck.Value < MinWeather then
-		local CheckTrans = GetCurrentTranscenderSword()
-		if CheckTrans then
-			WithMovementLock(function()
-				BankTranscenderSword()
-			end)
-		end
-		return false
-	end
 	local sword = GetCurrentTranscenderSword()
 
 	if not sword then
@@ -2238,9 +2252,7 @@ local function RunTranscender()
 
 	for _, enchant in ipairs({"Enchant1", "Enchant2", "Enchant3"}) do
         if not AscendTranscend then break end
-        if game:GetService("ReplicatedStorage").Values.Lucks.Detailed.WeatherLuck.Value >= MinWeather then
-            TranscendEnchant(enchant)
-        end
+        TranscendEnchant(enchant)
     end
 
     RemoteEvent:FireServer("Set Transcender Mode", "")
