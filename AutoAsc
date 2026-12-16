@@ -1,4 +1,5 @@
---V1.0.7
+
+--V1.0.8
 _G.TargetRarity = ""
 _G.TargetQuality = ""
 _G.TargetMold = ""
@@ -732,15 +733,21 @@ local TargetOptions = {
     Class = GetNamesFromModule(ClassModule)
 }
 
-local OmniTierOptions = {}
+-- Omniscender target names are independent of Mold names. Keep this list
+-- explicit so the autocomplete never suggests a Mold such as Americium.
+local OmniTierOptions = {
+    "Bronze",
+    "Silver",
+    "Gold",
+    "Sapphire",
+    "Emerald",
+    "Ruby",
+    "Amethyst",
+    "Diamond"
+}
+
 local OmniTierIndex = {}
-for tier = 1, 6 do
-    local tierName = OmniscenderModule.TierData(tier).Name
-    OmniTierOptions[#OmniTierOptions + 1] = tierName
-    OmniTierIndex[string.lower(tierName)] = tier
-end
--- Accept the familiar tier names even if the game's Mold table formats them differently.
-for tier, tierName in ipairs({"Bronze", "Silver", "Gold", "Sapphire", "Emerald", "Ruby"}) do
+for tier, tierName in ipairs(OmniTierOptions) do
     OmniTierIndex[string.lower(tierName)] = tier
 end
 
