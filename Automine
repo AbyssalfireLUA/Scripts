@@ -1,5 +1,6 @@
+
 --[[
-    v1.1.0
+    v1.2.1
 ]]
 
 print("[Auto Miner] Script started; setting up...")
@@ -26,10 +27,11 @@ if not Remote then error("[Auto Miner] Mining remote was not found.") end
 print("[Auto Miner] Services found; loading ore textures...")
 
 -- Settings
-local SCAN_RADIUS = 26 -- game module defines mining reach as 26 studs
-local MINE_INTERVAL = 0.25
-local EMPTY_SCAN_INTERVAL = 0.35
-local TARGET_SWITCH_DELAY = 0.1
+local SCAN_RADIUS = 50 -- game module defines mining reach as 26 studs
+local MINE_INTERVAL = 0 -- request as fast as the client scheduler allows (typically up to frame rate)
+local TARGET_SCAN_INTERVAL = 0 -- refresh the three-block batch periodically
+local EMPTY_SCAN_INTERVAL = 0
+local TARGET_BATCH_SIZE = math.huge -- batch mode queues every eligible nearby ore
 
 -- Exact grid constants from the game's Mining module
 local WIDTH = 1024
@@ -38,11 +40,16 @@ local ORIGIN = Vector3.new(-40000, 0, 0)
 local GRID_CENTER = 511.5 -- exact u7 value from the game's ENTRY/HALF calculation
 
 local running = false
+local activeMiningMode = "normal" -- normal, down, outward_up
+local batchModeEnabled = true -- ON by default to preserve the current multi-target behaviour
 local currentID = nil
 local currentTargetBlock = nil
 local currentTargetOreName = nil
 local currentTargetInventoryBefore = nil
 local currentTargetYieldReserved = false
+local activeBatch = {} -- current rolling targets; each target is tracked until its block disappears
+local batchTargetStates = {} -- [BasePart] = {ID, OreName, YieldReserved}
+local batchCursor = 1
 local yieldTrackers = {} -- per-ore HUD baselines and queued Auto Miner breaks
 local workerToken = 0
 
@@ -101,6 +108,8 @@ end
 local ORE_TEXTURE_NAMES = {
     ["70545536950075"] = "Nullstone",
     ["70861217649565"] = "Kingsgold",
+    ["71450778581655"] = "Wraithstone",
+    ["71601852827284"] = "Entropium",
     ["71645176557722"] = "Coral",
     ["71662572788388"] = "Sulfur",
     ["71675494439634"] = "Tidestone",
@@ -111,29 +120,58 @@ local ORE_TEXTURE_NAMES = {
     ["72703105161681"] = "Garnet",
     ["72859047046962"] = "Peat",
     ["73296631155486"] = "Platinum",
+    ["73384727717475"] = "Infernite",
+    ["73757484051959"] = "Stardust",
+    ["73898548104307"] = "Ammonite",
     ["74006695346922"] = "Seraphite",
     ["74153073306783"] = "Darkmatter",
     ["74361551061865"] = "Cobalt",
     ["74792251127912"] = "Sapphire",
     ["75096804358180"] = "Amber",
+    ["75234126795892"] = "Chalk",
+    ["75291933333085"] = "Prismsoul",
+    ["75498784906790"] = "Chronite",
+    ["76326139255650"] = "Ivory",
     ["76363693409767"] = "Aetherium",
+    ["76674585876275"] = "Starsoul",
     ["76764738065677"] = "Slag",
+    ["76797648369904"] = "Runestone",
+    ["77213553240120"] = "Nihilite",
     ["77490874145987"] = "Garnet",
+    ["77929001971455"] = "Mica",
     ["77961184773431"] = "Dragonglass",
     ["78157213267445"] = "Cindersoul",
     ["78265781481784"] = "Celestite",
+    ["78270561424817"] = "Bloodglass",
+    ["79183068614390"] = "Pumice",
     ["79315929848253"] = "Antimatter",
     ["79715210357188"] = "Sunstone",
+    ["80085001754188"] = "Haloshard",
+    ["80139870876832"] = "Fossil",
     ["80156834948114"] = "Bloodstone",
     ["80186494342280"] = "Echostone",
+    ["80264166235062"] = "Plaguestone",
+    ["81164520760786"] = "Graphite",
+    ["81189907197297"] = "Embersilver",
+    ["81380420098888"] = "Mica",
+    ["81621781466127"] = "Umbrite",
+    ["81659774703106"] = "Wraithstone",
+    ["81974437515697"] = "Supernovite",
     ["82807239510290"] = "Angelite",
+    ["83016300834431"] = "Illusionite",
+    ["83103517371063"] = "Reflectium",
+    ["83247702169460"] = "Kaleidite",
+    ["83316016029758"] = "Primevite",
     ["83328474810796"] = "Larimar",
     ["83505753922173"] = "Frostsilver",
     ["83728005374807"] = "Sunsteel",
     ["83954624018742"] = "Aetherium",
     ["84231716204964"] = "Hematite",
     ["84236437348171"] = "Obsidian",
+    ["84290514947509"] = "Nebulite",
+    ["84416047650239"] = "Pyrestone",
     ["84461592318377"] = "Mithril",
+    ["84621303125247"] = "Shadowsteel",
     ["84824209431652"] = "Aquamarine",
     ["84904784355698"] = "Emerald",
     ["84937587894747"] = "Obsidian",
@@ -142,133 +180,291 @@ local ORE_TEXTURE_NAMES = {
     ["85264977371987"] = "Iridium",
     ["85295354300504"] = "Starmetal",
     ["85317005999434"] = "Starmetal",
+    ["85332494026331"] = "Quasarite",
     ["85356607541825"] = "Glimmerfrost",
     ["85392433313296"] = "Pearl",
+    ["85418110242072"] = "Sandglass",
+    ["85961733328429"] = "Ossuarite",
+    ["86178770908133"] = "Bloodglass",
     ["86180777940981"] = "Electrum",
+    ["86232748374409"] = "Stormheart",
+    ["86431705266260"] = "Doomsteel",
+    ["87169614691940"] = "Ammonite",
     ["87544251034695"] = "Moonstone",
     ["87572133382965"] = "Diamond",
+    ["88071162112092"] = "Elderbone",
     ["88237365816964"] = "Larimar",
     ["88397437784617"] = "Amethyst",
+    ["88404716570572"] = "Selenite",
+    ["88609955474974"] = "Gearheart",
+    ["88645122140022"] = "Gearsteel",
+    ["88745110372673"] = "Infernite",
+    ["88808450072001"] = "Nightshard",
+    ["89133420078502"] = "Rust",
     ["89517687559703"] = "Abalone",
     ["89561516170002"] = "Quartz",
+    ["89601009109680"] = "Pulsarite",
     ["89721553038501"] = "Clay",
+    ["90016108017223"] = "Labradorite",
+    ["90170120753492"] = "Spectrite",
+    ["90179714592879"] = "Tempestite",
     ["90651294233315"] = "Jade",
+    ["90707390778907"] = "Wyrmscale",
+    ["91128789753147"] = "Shale",
     ["91385120293085"] = "Glowstone",
+    ["91476546025201"] = "Stardust",
     ["91508078739850"] = "Flint",
+    ["91582706355256"] = "Pulsarite",
+    ["92023527362490"] = "Cogsilver",
     ["92129352703566"] = "Glowstone",
+    ["92307843292578"] = "Pewter",
     ["94003530025357"] = "Topaz",
+    ["94120658879902"] = "Ashsoul",
     ["94514676109052"] = "Celestite",
     ["94565008806584"] = "Topaz",
     ["94571260011565"] = "Peridot",
+    ["94821076824453"] = "Feldspar",
     ["94926187276411"] = "Firebrand",
     ["95081722377865"] = "Citrine",
     ["95256662901525"] = "Meteorite",
     ["95350066390674"] = "Osmium",
     ["96170714339184"] = "Seraphite",
+    ["96332140255092"] = "Cinnabar",
     ["96363143541882"] = "Malachite",
     ["96803776104913"] = "Leviathite",
+    ["97059714577220"] = "Fluorite",
     ["97713731781240"] = "Sapphire",
     ["98034063334771"] = "Sunstone",
+    ["98296388044735"] = "Chronite",
     ["98498341581731"] = "Copper",
+    ["98499094272610"] = "Galaxite",
+    ["98657387240742"] = "Jet",
     ["98802634877567"] = "Onyx",
+    ["98812362055089"] = "Doomsteel",
+    ["99111830308141"] = "Galaxite",
+    ["99355863647188"] = "Mudstone",
+    ["99436856712443"] = "Coreflame",
     ["99596678917700"] = "Bluesteel",
+    ["99680595931729"] = "Venomsoul",
+    ["100086863204420"] = "Blackrock",
     ["100269525329374"] = "Abalone",
+    ["100303151494129"] = "Wyrmscale",
     ["100597967674297"] = "Bismuth",
     ["100849476436358"] = "Lumenite",
+    ["100911339019005"] = "Pyrestone",
+    ["101343106248155"] = "Illusionite",
+    ["101350316589088"] = "Quicksilver",
+    ["101539171833178"] = "Supernovite",
     ["101572465415937"] = "Glacier",
     ["101746284312035"] = "Salt",
+    ["101758564970925"] = "Voltaite",
     ["102443866824702"] = "Copper",
+    ["102446847633350"] = "Reflectium",
     ["102681922235678"] = "Lapis",
+    ["102730430215964"] = "Blackrock",
+    ["103271524627645"] = "Rust",
     ["104282993844147"] = "Onyx",
+    ["104511212119805"] = "Gloomstone",
     ["104754369672868"] = "Bloodstone",
     ["104882532888965"] = "Amber",
+    ["105062055601519"] = "Specularite",
+    ["105384561892819"] = "Shadowsteel",
+    ["105385264706783"] = "Venomsoul",
+    ["105454678232253"] = "Eclipsium",
     ["105531300932936"] = "Tidestone",
     ["105939499045803"] = "Seaglass",
     ["106068672694580"] = "Skystone",
+    ["106834836444373"] = "Moonsilver",
     ["106836651406733"] = "Electrum",
+    ["106896919041031"] = "Tin",
+    ["107131713982659"] = "Shadeheart",
+    ["107190544837792"] = "Abyssheart",
+    ["107331558642258"] = "Prismsoul",
+    ["107527953202826"] = "Chalk",
     ["108234916008257"] = "Coral",
+    ["108688158281493"] = "Nihilite",
+    ["108706818035305"] = "Gearheart",
+    ["108773580908708"] = "Basiliskite",
     ["108903220215606"] = "Gold",
+    ["108976976294149"] = "Starsoul",
     ["108994152732672"] = "Iron",
+    ["109035584573435"] = "Sparkheart",
+    ["109102930015834"] = "Tourmaline",
     ["109255349529459"] = "Salt",
     ["110123455864407"] = "Azure",
+    ["110130004140041"] = "Viridine",
     ["110168360762995"] = "Dragonglass",
     ["110326700338996"] = "Magnetite",
+    ["110573203437161"] = "Charoite",
+    ["110757492879846"] = "Prismheart",
+    ["110839528443862"] = "Mudstone",
+    ["111008230773524"] = "Cometstone",
     ["111061782811002"] = "Amethyst",
     ["111268680471385"] = "Worldheart",
+    ["111355255078790"] = "Sandglass",
     ["111507525804844"] = "Coal",
+    ["111665770874608"] = "Cindercrown",
     ["111717565012870"] = "Antimatter",
     ["111966081071767"] = "Peridot",
+    ["112002925349452"] = "Iridescite",
+    ["112502550036720"] = "Eternium",
     ["112524998269123"] = "Meteorite",
+    ["112594935656682"] = "Specularite",
     ["112693631404916"] = "Sunsteel",
     ["112801792349061"] = "Glimmerfrost",
+    ["113024453199494"] = "Stormquartz",
+    ["113096387412312"] = "Cinnabar",
     ["113697075246958"] = "Solarite",
+    ["113705607115186"] = "Soot",
     ["113889662264643"] = "Coal",
     ["114082601263153"] = "Glacier",
+    ["114105319540817"] = "Selenite",
+    ["114303727680228"] = "Gloomstone",
     ["114608188046329"] = "Kingsgold",
+    ["114709663740443"] = "Riftglass",
+    ["115317951592439"] = "Haloshard",
     ["115396948979282"] = "Cindersoul",
+    ["115492060567241"] = "Prismalite",
     ["115572130125376"] = "Emberstone",
+    ["115725387552029"] = "Pewter",
+    ["116075944257126"] = "Stormquartz",
     ["116234685316922"] = "Voidstone",
     ["116493907169792"] = "Phoenixite",
+    ["116510527285201"] = "Serpentine",
     ["116784422590858"] = "Elderheart",
     ["117098466978618"] = "Turquoise",
     ["117375813007721"] = "Lapis",
+    ["117449875600538"] = "Tideheart",
+    ["117571237785697"] = "Brass",
     ["117673822993723"] = "Citrine",
+    ["117737453154192"] = "Sporelight",
     ["118101679973853"] = "Aurelite",
+    ["118148821907933"] = "Raptorite",
     ["118325009078098"] = "Phoenixite",
     ["118992806021468"] = "Azure",
+    ["119086020432665"] = "Serpentine",
+    ["119232971522021"] = "Shadeheart",
+    ["119301809914850"] = "Iridescite",
+    ["119327678714180"] = "Scoria",
     ["119548703648303"] = "Bismuth",
+    ["119774701567702"] = "Tin",
+    ["119839650814301"] = "Ashsoul",
+    ["119939536396819"] = "Dreadstone",
+    ["120471391382681"] = "Mirrorstone",
+    ["120608378414146"] = "Tempestite",
     ["120678765202482"] = "Voidstone",
     ["120922233695094"] = "Skystone",
     ["121026327755455"] = "Worldheart",
+    ["121496512247259"] = "Shale",
+    ["121958762999801"] = "Nebulite",
+    ["122184662716137"] = "Bog Iron",
+    ["122461888108405"] = "Fossil",
+    ["122621884886249"] = "Pumice",
     ["122850814916306"] = "Halcyon",
+    ["122918015828140"] = "Tideheart",
     ["122918243824254"] = "Jade",
+    ["122925534312551"] = "Prismheart",
+    ["123137306070888"] = "Viridine",
+    ["123317772728540"] = "Fluorite",
+    ["123430450224293"] = "Elderbone",
+    ["123563727580190"] = "Abyssheart",
+    ["123592882155217"] = "Mirrorstone",
+    ["124005057676577"] = "Mirrorsoul",
     ["124023774048938"] = "Emerald",
+    ["124312889967364"] = "Fulgurite",
     ["124421102917219"] = "Heartfire",
     ["124471331069924"] = "Opal",
     ["124579966964992"] = "Elderheart",
     ["124675784213096"] = "Bronze",
     ["125167575677236"] = "Firebrand",
+    ["125418093953545"] = "Basiliskite",
     ["125506779629750"] = "Iridium",
+    ["125751304416352"] = "Venomite",
     ["125912989617553"] = "Aurelite",
+    ["126047655553530"] = "Venomite",
     ["126312583553044"] = "Angelite",
     ["126332280682938"] = "Turquoise",
     ["126368400025951"] = "Platinum",
+    ["126570610862666"] = "Scoria",
     ["126829070719068"] = "Silver",
+    ["126857881354646"] = "Feldspar",
+    ["127181083303906"] = "Omnium",
+    ["127519888351559"] = "Entropium",
+    ["127841794777645"] = "Ivory",
     ["127880441118218"] = "Aquamarine",
+    ["127914385373435"] = "Moonsilver",
+    ["127937327828375"] = "Charoite",
     ["127941405127049"] = "Lumenite",
     ["128005209419574"] = "Osmium",
+    ["128064466817631"] = "Voltaite",
+    ["128096851412017"] = "Cogsilver",
     ["128181653671325"] = "Sulfur",
+    ["128194877742026"] = "Coreflame",
+    ["128263102229639"] = "Stormheart",
+    ["128292239301669"] = "Bog Iron",
     ["128558152122832"] = "Leviathite",
+    ["128607983641795"] = "Sporelight",
+    ["128927761587190"] = "Tourmaline",
+    ["128967935739547"] = "Ossuarite",
     ["129679942102762"] = "Cobalt",
     ["129790175545580"] = "Frostsilver",
+    ["129829990579152"] = "Thunderite",
+    ["130072890631300"] = "Eclipsium",
+    ["130167221710598"] = "Gearsteel",
+    ["130312235186626"] = "Cometstone",
+    ["130575863758046"] = "Graphite",
     ["130775189710608"] = "Mithril",
     ["130960029921594"] = "Pearl",
     ["131007696995710"] = "Heartfire",
+    ["131062363190320"] = "Labradorite",
     ["131092349742822"] = "Magnetite",
     ["131442689380118"] = "Emberstone",
+    ["131780126451871"] = "Omnium",
+    ["132004195974771"] = "Quicksilver",
+    ["132019670651062"] = "Kaleidite",
     ["132134706705042"] = "Ruby",
     ["132465859257747"] = "Ruby",
     ["132488355221006"] = "Halcyon",
     ["132794367684207"] = "Slag",
     ["133210398261012"] = "Gold",
     ["133389287012492"] = "Quartz",
+    ["133449224772677"] = "Prismalite",
+    ["133478246659686"] = "Brass",
+    ["133594756121287"] = "Plaguestone",
+    ["133631675582861"] = "Embersilver",
+    ["133791000722848"] = "Quasarite",
     ["134450719871493"] = "Silver",
     ["134484242988034"] = "Nullstone",
     ["134580480841996"] = "Krakenite",
     ["134768678448792"] = "Orichalcum",
+    ["135481223683159"] = "Spectrite",
     ["135533457820086"] = "Solarite",
     ["135543109444542"] = "Hematite",
     ["135577459184144"] = "Moonstone",
     ["135670028816968"] = "Echostone",
     ["135821556726284"] = "Seaglass",
     ["135894924512238"] = "Darkmatter",
+    ["135932777864422"] = "Primevite",
     ["136071409020277"] = "Bluesteel",
+    ["136534362183320"] = "Jet",
+    ["136836213427283"] = "Runestone",
     ["136952910022340"] = "Diamond",
+    ["137037950768958"] = "Raptorite",
     ["137163020538117"] = "Clay",
+    ["137211627887534"] = "Sparkheart",
+    ["137223183945376"] = "Riftglass",
+    ["137541763795485"] = "Cindercrown",
+    ["137947026532819"] = "Umbrite",
     ["138067116482688"] = "Malachite",
     ["138127284991063"] = "Flint",
+    ["138351105515790"] = "Nightshard",
+    ["138938056985912"] = "Fulgurite",
     ["139278945114284"] = "Peat",
     ["139555158418407"] = "Bronze",
+    ["139574720285690"] = "Dreadstone",
+    ["140150242781976"] = "Thunderite",
+    ["140397339349288"] = "Soot",
+    ["140402172861622"] = "Mirrorsoul",
     ["140486432736424"] = "Frostheart",
     ["140684171903136"] = "Frostheart"
 }
@@ -458,18 +654,20 @@ task.spawn(function()
 end)
 
 MineBlocks.ChildRemoved:Connect(function(block)
-    -- Only queue a yield when the exact current Auto Miner target disappears.
-    if running and currentTargetBlock == block then
-        local minedType = currentTargetOreName or "Stone"
-        local hadYieldReservation = currentTargetYieldReserved
-        currentTargetBlock, currentTargetOreName, currentTargetInventoryBefore = nil, nil, nil
-        currentTargetYieldReserved = false
-        if minedType == "Stone" then
+    -- A block can disappear at any point while the three-target batch is cycling.
+    local state = batchTargetStates[block]
+    if running and state then
+        batchTargetStates[block] = nil
+        if state.OreName then
+            registerAutoMinedOre(state.OreName, state.YieldReserved)
+        else
             autoMinedCounts.Stone = (autoMinedCounts.Stone or 0) + 1
             autoMinedTotal = autoMinedTotal + 1
             if refreshCounterDisplay then refreshCounterDisplay() end
-        else
-            registerAutoMinedOre(minedType, hadYieldReservation)
+        end
+        if currentTargetBlock == block then
+            currentTargetBlock, currentTargetOreName, currentTargetInventoryBefore = nil, nil, nil
+            currentTargetYieldReserved = false
         end
     end
     blockCache[block] = nil
@@ -668,48 +866,57 @@ local function stopCaveScanner()
 end
 
 local function stopCurrentTarget()
-    if currentTargetYieldReserved then
-        cancelAutoMinedOreReservation(currentTargetOreName)
-        currentTargetYieldReserved = false
+    -- Cancel any still-pending HUD reservations when the miner is stopped or filters change.
+    for block, state in pairs(batchTargetStates) do
+        if state.YieldReserved and state.OreName then
+            cancelAutoMinedOreReservation(state.OreName)
+        end
+        batchTargetStates[block] = nil
     end
+    table.clear(activeBatch)
+    batchCursor = 1
     if currentID ~= nil then
-        pcall(function()
-            Remote:FireServer("Mine Target", -1)
-        end)
+        pcall(function() Remote:FireServer("Mine Target", -1) end)
         currentID = nil
     end
-    currentTargetBlock = nil
-    currentTargetOreName = nil
-    currentTargetInventoryBefore = nil
+    currentTargetBlock, currentTargetOreName, currentTargetInventoryBefore = nil, nil, nil
+    currentTargetYieldReserved = false
 end
 
-local function findBestBlock()
+local function findBestBlocks(limit, mode)
     local root = getRoot()
-    if not root then
-        return nil
-    end
+    if not root then return {} end
 
-    local nearestOre, nearestOreDistance
-    local nearestStone, nearestStoneDistance
-
-    local nearestOreName = nil
-
+    local ores, stones = {}, {}
+    local radiusSq = SCAN_RADIUS * SCAN_RADIUS
     for block, oreName in pairs(blockCache) do
         if block.Parent == MineBlocks then
-            local distance = (block.Position - root.Position).Magnitude
+            local offset = block.Position - root.Position
+            local distanceSq = offset:Dot(offset)
+            local eligible = distanceSq <= radiusSq
+            local sortDistance = distanceSq
 
-            if distance <= SCAN_RADIUS then
+            if mode == "down" then
+                -- Mine the same vertical column, up to 50 studs beneath the player.
+                -- Use a small half-block allowance so grid-centred blocks at the
+                -- 50-stud boundary are not excluded by their centre position.
+                local horizontalSq = offset.X * offset.X + offset.Z * offset.Z
+                eligible = offset.Y < -0.5
+                    and offset.Y >= -50.5
+                    and horizontalSq <= (BLOCK * 0.55) ^ 2
+                sortDistance = math.abs(offset.Y)
+            elseif mode == "outward_up" then
+                -- Include blocks level with the player and up to 1 stud below,
+                -- while still allowing blocks outward and above within scan range.
+                eligible = distanceSq <= radiusSq and offset.Y >= -1
+            end
+
+            if eligible then
+                local entry = {Block = block, OreName = oreName or nil, DistanceSq = sortDistance}
                 if oreName then
-                    if enabledTypes[oreName]
-                        and (not nearestOreDistance or distance < nearestOreDistance) then
-                        nearestOre = block
-                        nearestOreDistance = distance
-                        nearestOreName = oreName
-                    end
-                elseif enabledTypes.Stone
-                    and (not nearestStoneDistance or distance < nearestStoneDistance) then
-                    nearestStone = block
-                    nearestStoneDistance = distance
+                    if enabledTypes[oreName] then ores[#ores + 1] = entry end
+                elseif enabledTypes.Stone then
+                    stones[#stones + 1] = entry
                 end
             end
         else
@@ -717,17 +924,55 @@ local function findBestBlock()
         end
     end
 
-    -- Enabled ores always take priority. Enabled stone is selected only
-    -- when no enabled ore is currently within the scan radius.
-    local selectedBlock = nearestOre or nearestStone
-    local selectedDistance = nearestOre and nearestOreDistance or nearestStoneDistance
+    -- Sort all enabled ores together by distance, regardless of ore type.
+    -- Stone is used only when there are no enabled ores in the scan area.
+    local function byDistance(a, b) return a.DistanceSq < b.DistanceSq end
+    table.sort(ores, byDistance)
+    table.sort(stones, byDistance)
+    local result = {}
+    local source = #ores > 0 and ores or stones
+    for i = 1, math.min(limit, #source) do
+        local entry = source[i]
+        entry.ID = getMiningID(entry.Block.Position)
+        entry.Distance = math.sqrt(entry.DistanceSq)
+        result[#result + 1] = entry
+    end
+    return result
+end
 
-    if selectedBlock then
-        return selectedBlock, selectedDistance, getMiningID(selectedBlock.Position),
-            nearestOreName
+local function refreshTargetBatch()
+    -- Batch mode queues every eligible nearby ore at once, regardless of ore type.
+    -- Stone remains a fallback only when no enabled ores are found in range.
+    local targetLimit = batchModeEnabled and TARGET_BATCH_SIZE or 1
+    local candidates = findBestBlocks(targetLimit, activeMiningMode)
+    local nextBatch, keep = {}, {}
+    for _, candidate in ipairs(candidates) do
+        local block = candidate.Block
+        keep[block] = true
+        local state = batchTargetStates[block]
+        if not state then
+            state = {ID = candidate.ID, OreName = candidate.OreName, YieldReserved = false}
+            if candidate.OreName then
+                beginTargetYieldSnapshot(candidate.OreName)
+                reserveAutoMinedOre(candidate.OreName)
+                state.YieldReserved = true
+            end
+            batchTargetStates[block] = state
+        end
+        nextBatch[#nextBatch + 1] = candidate
     end
 
-    return nil
+    -- Drop targets no longer among the nearest eligible three; release their reservations.
+    for block, state in pairs(batchTargetStates) do
+        if not keep[block] then
+            if state.YieldReserved and state.OreName then
+                cancelAutoMinedOreReservation(state.OreName)
+            end
+            batchTargetStates[block] = nil
+        end
+    end
+    activeBatch = nextBatch
+    if batchCursor > #activeBatch then batchCursor = 1 end
 end
 
 -- UI
@@ -742,7 +987,7 @@ gui.Parent = PlayerGui
 
 local frame = Instance.new("Frame")
 frame.Name = "Main"
-frame.Size = UDim2.fromOffset(220, 140)
+frame.Size = UDim2.fromOffset(220, 201)
 frame.Position = UDim2.new(0.5, -110, 0.72, 0)
 frame.BackgroundColor3 = Color3.fromRGB(25, 27, 38)
 frame.BorderSizePixel = 0
@@ -786,11 +1031,46 @@ local toggleCorner = Instance.new("UICorner")
 toggleCorner.CornerRadius = UDim.new(0, 6)
 toggleCorner.Parent = toggle
 
+local function makeModeButton(name, label, x)
+    local button = Instance.new("TextButton")
+    button.Name = name
+    button.Size = UDim2.new(0.5, -12, 0, 24)
+    button.Position = UDim2.fromOffset(x, 64)
+    button.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+    button.BorderSizePixel = 0
+    button.Text = label .. ": OFF"
+    button.TextColor3 = Color3.fromRGB(242, 243, 249)
+    button.TextSize = 10
+    button.Font = Enum.Font.GothamBold
+    button.Parent = frame
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 5)
+    c.Parent = button
+    return button
+end
+
+local downToggle = makeModeButton("DigDownToggle", "DIG DOWN", 8)
+local outwardToggle = makeModeButton("OutwardUpToggle", "OUT + UP", 114)
+
+local batchToggle = Instance.new("TextButton")
+batchToggle.Name = "BatchModeToggle"
+batchToggle.Size = UDim2.new(1, -16, 0, 23)
+batchToggle.Position = UDim2.fromOffset(8, 93)
+batchToggle.BackgroundColor3 = Color3.fromRGB(45, 132, 91)
+batchToggle.BorderSizePixel = 0
+batchToggle.Text = "BATCH MODE: ON"
+batchToggle.TextColor3 = Color3.fromRGB(242, 243, 249)
+batchToggle.TextSize = 11
+batchToggle.Font = Enum.Font.GothamBold
+batchToggle.Parent = frame
+local batchToggleCorner = Instance.new("UICorner")
+batchToggleCorner.CornerRadius = UDim.new(0, 6)
+batchToggleCorner.Parent = batchToggle
 
 caveButton = Instance.new("TextButton")
 caveButton.Name = "CaveScannerToggle"
 caveButton.Size = UDim2.new(1, -16, 0, 23)
-caveButton.Position = UDim2.fromOffset(8, 64)
+caveButton.Position = UDim2.fromOffset(8, 120)
 caveButton.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
 caveButton.BorderSizePixel = 0
 caveButton.Text = "CAVES: OFF"
@@ -824,7 +1104,7 @@ filtersButton.Parent = frame
 local countsButton = Instance.new("TextButton")
 countsButton.Name = "AutoMinedCountsToggle"
 countsButton.Size = UDim2.new(1, -16, 0, 22)
-countsButton.Position = UDim2.fromOffset(8, 91)
+countsButton.Position = UDim2.fromOffset(8, 147)
 countsButton.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
 countsButton.BorderSizePixel = 0
 countsButton.Text = "COUNTS"
@@ -957,7 +1237,7 @@ filtersButtonCorner.Parent = filtersButton
 status = Instance.new("TextLabel")
 status.Name = "Status"
 status.Size = UDim2.new(1, -16, 0, 16)
-status.Position = UDim2.fromOffset(8, 117)
+status.Position = UDim2.fromOffset(8, 174)
 status.BackgroundTransparency = 1
 status.Text = "Idle | Radius: " .. SCAN_RADIUS
 status.TextColor3 = Color3.fromRGB(184, 187, 202)
@@ -1228,13 +1508,23 @@ UserInputService.InputChanged:Connect(function(input)
 end)
 
 local function setUIState()
-    if running then
+    if running and activeMiningMode == "normal" then
         toggle.Text = "MINING: ON"
         toggle.BackgroundColor3 = Color3.fromRGB(45, 132, 91)
     else
         toggle.Text = "MINING: OFF"
         toggle.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
-        status.Text = "Idle | Radius: " .. SCAN_RADIUS
+        if not running then status.Text = "Idle | Radius: " .. SCAN_RADIUS end
+    end
+    if downToggle and outwardToggle then
+        downToggle.Text = "DIG DOWN: " .. (running and activeMiningMode == "down" and "ON" or "OFF")
+        outwardToggle.Text = "OUT + UP: " .. (running and activeMiningMode == "outward_up" and "ON" or "OFF")
+        downToggle.BackgroundColor3 = running and activeMiningMode == "down" and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
+        outwardToggle.BackgroundColor3 = running and activeMiningMode == "outward_up" and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
+    end
+    if batchToggle then
+        batchToggle.Text = "BATCH MODE: " .. (batchModeEnabled and "ON" or "OFF")
+        batchToggle.BackgroundColor3 = batchModeEnabled and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
     end
 end
 
@@ -1245,73 +1535,84 @@ local function stopMining()
     setUIState()
 end
 
-local function startMining()
-    if running then
-        return
-    end
+local function startMining(mode)
+    if running then return end
 
+    activeMiningMode = mode or "normal"
     running = true
     workerToken = workerToken + 1
     local myToken = workerToken
     setUIState()
-    status.Text = "Searching for nearby ores..."
+    status.Text = (activeMiningMode == "down" and "Digging straight down..." or activeMiningMode == "outward_up" and "Mining outward and up..." or "Searching for nearby ores...")
 
     task.spawn(function()
-        while running and workerToken == myToken do
-            local block, distance, id, oreName = findBestBlock()
+        local nextTargetScan = 0
+        local lastStatusUpdate = 0
 
-            if not block then
-                stopCurrentTarget()
+        while running and workerToken == myToken do
+            local now = os.clock()
+            if now >= nextTargetScan or #activeBatch == 0 then
+                refreshTargetBatch()
+                nextTargetScan = now + TARGET_SCAN_INTERVAL
+            end
+
+            if #activeBatch == 0 then
+                currentID = nil
                 status.Text = "No blocks nearby | Radius: " .. SCAN_RADIUS
                 task.wait(EMPTY_SCAN_INTERVAL)
             else
-                -- Select the nearest ore, then re-scan every mining interval.
-                -- If another ore becomes closer (or the player moves), switch
-                -- immediately instead of staying locked to the old target.
-                if currentID ~= id then
-                    stopCurrentTarget()
+                -- Fire at three candidate blocks in a tight rotating pipeline.
+                -- We do not wait for one block to disappear before requesting the next.
+                local target = activeBatch[batchCursor]
+                if not target or target.Block.Parent ~= MineBlocks then
+                    nextTargetScan = 0
                     task.wait()
+                else
+                    batchCursor = (batchCursor % #activeBatch) + 1
+                    currentID = target.ID
+                    currentTargetBlock = target.Block
+                    currentTargetOreName = target.OreName
+                    currentTargetInventoryBefore = nil
+                    currentTargetYieldReserved = false
 
-                    if not running or workerToken ~= myToken then
-                        break
+                    if now - lastStatusUpdate >= 0.15 then
+                        local root = getRoot()
+                        local distance = root and (target.Block.Position - root.Position).Magnitude or target.Distance
+                        if batchModeEnabled then
+                            status.Text = string.format(
+                                "%s | Batch %d/%d | %s | %.1f studs",
+                                activeMiningMode == "down" and "DOWN" or activeMiningMode == "outward_up" and "OUT+UP" or "NORMAL",
+                                batchCursor == 1 and #activeBatch or batchCursor - 1,
+                                #activeBatch,
+                                target.OreName or "Rock",
+                                distance or 0
+                            )
+                        else
+                            status.Text = string.format(
+                                "%s | SINGLE | %s | %.1f studs",
+                                activeMiningMode == "down" and "DOWN" or activeMiningMode == "outward_up" and "OUT+UP" or "NORMAL",
+                                target.OreName or "Rock",
+                                distance or 0
+                            )
+                        end
+                        lastStatusUpdate = now
                     end
 
-                    currentID = id
-                    currentTargetInventoryBefore = beginTargetYieldSnapshot(oreName)
-                end
-
-                currentTargetBlock = block
-                currentTargetOreName = oreName
-                if oreName and not currentTargetYieldReserved then
-                    reserveAutoMinedOre(oreName)
-                    currentTargetYieldReserved = true
-                end
-
-                status.Text = string.format(
-                    "%s | %.1f studs | ID %d",
-                    oreName or "Rock",
-                    distance,
-                    id
-                )
-
-                local ok, err = pcall(function()
-                    Remote:FireServer("Mine Target", currentID)
-                end)
-
-                if not ok then
-                    warn("[Auto Miner] Remote error:", err)
-                    stopCurrentTarget()
-                    task.wait(EMPTY_SCAN_INTERVAL)
-                else
-                    -- Return to the outer loop after each hit. This refreshes
-                    -- the nearest-ore choice every 0.25 seconds.
-                    task.wait()
+                    local ok, err = pcall(function()
+                        Remote:FireServer("Mine Target", target.ID)
+                    end)
+                    if not ok then
+                        warn("[Auto Miner] Remote error:", err)
+                        nextTargetScan = 0
+                        task.wait(EMPTY_SCAN_INTERVAL)
+                    else
+                        task.wait(MINE_INTERVAL)
+                    end
                 end
             end
         end
 
         stopCurrentTarget()
-
         if workerToken == myToken then
             running = false
             setUIState()
@@ -1319,12 +1620,37 @@ local function startMining()
     end)
 end
 
-toggle.MouseButton1Click:Connect(function()
-    if running then
+local function updateModeButtons()
+    downToggle.Text = "DIG DOWN: " .. (running and activeMiningMode == "down" and "ON" or "OFF")
+    outwardToggle.Text = "OUT + UP: " .. (running and activeMiningMode == "outward_up" and "ON" or "OFF")
+    downToggle.BackgroundColor3 = running and activeMiningMode == "down" and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
+    outwardToggle.BackgroundColor3 = running and activeMiningMode == "outward_up" and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
+    batchToggle.Text = "BATCH MODE: " .. (batchModeEnabled and "ON" or "OFF")
+    batchToggle.BackgroundColor3 = batchModeEnabled and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
+    toggle.Text = running and activeMiningMode == "normal" and "MINING: ON" or "MINING: OFF"
+    toggle.BackgroundColor3 = running and activeMiningMode == "normal" and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
+end
+
+local function toggleMode(mode)
+    if running and activeMiningMode == mode then
         stopMining()
     else
-        startMining()
+        if running then stopMining() end
+        startMining(mode)
     end
+    updateModeButtons()
+end
+
+toggle.MouseButton1Click:Connect(function() toggleMode("normal") end)
+downToggle.MouseButton1Click:Connect(function() toggleMode("down") end)
+outwardToggle.MouseButton1Click:Connect(function() toggleMode("outward_up") end)
+batchToggle.MouseButton1Click:Connect(function()
+    batchModeEnabled = not batchModeEnabled
+    if running then
+        stopCurrentTarget()
+        status.Text = batchModeEnabled and "Batch mode enabled | refreshing targets..." or "Single-target mode | refreshing target..."
+    end
+    updateModeButtons()
 end)
 
 gui.Destroying:Connect(function()
