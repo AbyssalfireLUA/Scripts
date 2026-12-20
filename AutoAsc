@@ -1,5 +1,6 @@
 
 --V1.0.8
+-- Reliability update: bounded pickup waits, lock timeout, worker recovery, reduced UI polling.
 _G.TargetRarity = ""
 _G.TargetQuality = ""
 _G.TargetMold = ""
@@ -161,34 +162,32 @@ local Order = _G.Order or {
 }
 
 local MovementBusy = false
-local GreekAliases = {
-	Alpha = "α",
-	Beta = "β",
-	Delta = "Δ",
-	Sigma = "Σ",
-	Phi = "Φ",
-	Psi = "Ψ",
-	Omega = "Ω",
-    Xi = "ξ",
-    Zeta = "ζ",
-}
+local MovementLockStartedAt = 0
+local MovementLockTimeout = 20
 local function WithMovementLock(callback)
-	while MovementBusy do
-		task.wait(0.1)
-	end
+    local waitStarted = os.clock()
+    while MovementBusy do
+        if os.clock() - waitStarted >= MovementLockTimeout then
+            warn("[Auto Ascender] Movement lock wait timed out; skipping this cycle instead of freezing.")
+            return false
+        end
+        task.wait(0.1)
+    end
 
-	MovementBusy = true
+    MovementBusy = true
+    MovementLockStartedAt = os.clock()
 
-	local success, result = pcall(callback)
+    -- Always release the lock, including when a remote or character operation errors.
+    local success, result = xpcall(callback, debug.traceback)
+    MovementBusy = false
+    MovementLockStartedAt = 0
 
-	MovementBusy = false
+    if not success then
+        warn("[Auto Ascender] Movement operation failed:\n" .. tostring(result))
+        return false
+    end
 
-	if not success then
-		warn(result)
-		return false
-	end
-
-	return result
+    return result
 end
 
 local EnchantTierOrder = {
@@ -335,10 +334,107 @@ local LastAscendDataByType = {}
 local WebhookMessages = {}
 local WebhookSwordData = {}
 local PlrStats = Rep.Stats:WaitForChild(plr.Name)
-local OwnedSwordsFolder = workspace:WaitForChild("OwnSwords")
-	:WaitForChild(plr.Name)
-	:WaitForChild("Anchor")
-	:WaitForChild("Swords")
+-- Resolve the player's owned-sword folder dynamically. The game can rebuild
+-- Anchor/Swords during pickup, so caching the Folder instance at script startup
+-- can leave the automation watching an old, detached folder.
+local function GetOwnedSwordsFolder()
+    local ownSwords = workspace:FindFirstChild("OwnSwords")
+    local playerFolder = ownSwords and ownSwords:FindFirstChild(plr.Name)
+    local anchor = playerFolder and playerFolder:FindFirstChild("Anchor")
+    return anchor and anchor:FindFirstChild("Swords") or nil
+end
+
+local function IsSwordInOwnedInventory(swordName)
+    swordName = tostring(swordName)
+
+    local folder = GetOwnedSwordsFolder()
+    if not folder then
+        return false
+    end
+
+    -- The sword is normally a direct child. Descendant fallback handles
+    -- inventory layouts that add an intermediate container.
+    return folder:FindFirstChild(swordName) ~= nil
+        or folder:FindFirstChild(swordName, true) ~= nil
+end
+
+local function WaitForOwnedSword(swordName, timeout)
+    swordName = tostring(swordName)
+    timeout = timeout or 60
+
+    -- Check first in case replication completed before this function started.
+    if IsSwordInOwnedInventory(swordName) then
+        return true
+    end
+
+    local started = os.clock()
+    local nextDiagnostic = started + 5
+
+    while os.clock() - started < timeout do
+        local folder = GetOwnedSwordsFolder()
+
+        if folder then
+            -- Connect to both direct and descendant additions, then re-check
+            -- to close the race between the initial check and event hookup.
+            local signal = Instance.new("BindableEvent")
+            local connections = {}
+
+            local function onAdded(instance)
+                if instance.Name == swordName then
+                    signal:Fire(true)
+                end
+            end
+
+            table.insert(connections, folder.ChildAdded:Connect(onAdded))
+            table.insert(connections, folder.DescendantAdded:Connect(onAdded))
+
+            if IsSwordInOwnedInventory(swordName) then
+                for _, connection in ipairs(connections) do
+                    connection:Disconnect()
+                end
+                signal:Destroy()
+                return true
+            end
+
+            local remaining = math.min(0.5, timeout - (os.clock() - started))
+            local eventResult = false
+            local finished = false
+
+            task.delay(remaining, function()
+                if not finished then
+                    finished = true
+                    signal:Fire(false)
+                end
+            end)
+
+            eventResult = signal.Event:Wait()
+            finished = true
+
+            for _, connection in ipairs(connections) do
+                connection:Disconnect()
+            end
+            signal:Destroy()
+
+            if eventResult or IsSwordInOwnedInventory(swordName) then
+                return true
+            end
+        else
+            task.wait(0.2)
+        end
+
+        if os.clock() >= nextDiagnostic then
+            local current = GetOwnedSwordsFolder()
+            warn("[Auto Ascender] Still waiting for owned sword " .. swordName
+                .. "; current folder: " .. (current and current:GetFullName() or "NOT FOUND"))
+            nextDiagnostic = os.clock() + 5
+        end
+    end
+
+    local current = GetOwnedSwordsFolder()
+    warn("[Auto Ascender] Owned sword timed out: " .. swordName
+        .. "; folder: " .. (current and current:GetFullName() or "NOT FOUND"))
+    return false
+end
 local Paper = Rep:WaitForChild("Paper")
 local Remotes = Paper:WaitForChild("Remotes")
 local RemoteFunction = Remotes:WaitForChild("__remotefunction")
@@ -402,6 +498,25 @@ local function ReadAscendNotification(rawText)
 
 	local value, upgradeType
 
+    -- Lua patterns using %w do not reliably include Greek Unicode symbols.
+    -- Match Quality notification names against the game's actual Quality table.
+    if cleanText:find("Quality", 1, true) then
+        local bestName
+        for _, data in pairs(QualityModule) do
+            local name = data and data.Name
+            if name and name ~= "" and cleanText:find(name, 1, true) then
+                if not bestName or #name > #bestName then
+                    bestName = name
+                end
+            end
+        end
+
+        if bestName then
+            value = bestName
+            upgradeType = "Quality"
+        end
+    end
+
 	local patterns = {
 		{ pattern = "You have ascended your sword to%s+([%w%s%+%-]+)%s+Rarity", type = "Rarity" },
 		{ pattern = "You have ascended your sword to%s+([%w%s%+%-]+)%s+Quality", type = "Quality" },
@@ -412,14 +527,16 @@ local function ReadAscendNotification(rawText)
 		{ pattern = "You have gotten an%s+([%w%s%+%-]+)%s+Mold", type = "Mold" },
 	}
 
-	for _, data in ipairs(patterns) do
-		value = cleanText:match(data.pattern)
+    if not value then
+	    for _, data in ipairs(patterns) do
+		    value = cleanText:match(data.pattern)
 
-		if value then
-			upgradeType = data.type
-			break
-		end
-	end
+		    if value then
+			    upgradeType = data.type
+			    break
+		    end
+	    end
+    end
 
 	if value and upgradeType and rng then
 	table.insert(AscendNotificationQueue[upgradeType], {
@@ -709,33 +826,49 @@ for index, data in pairs(RarityModule) do
 end
 
 local QualityIndex = {}
-local QualityIndexLower = {}
+local QualityIndexNormalized = {}
+
+-- Normalise only case and formatting. The actual valid Quality names and
+-- their indices always come from ReplicatedStorage.Tables.Quality.
+local function NormalizeQualityName(value)
+    local clean = tostring(value or "")
+        :gsub("<[^>]->", "")
+        :gsub("%s+", "")
+
+    local greekCase = {
+        ["Α"] = "α", ["Β"] = "β", ["Γ"] = "γ", ["Δ"] = "δ",
+        ["Ε"] = "ε", ["Ζ"] = "ζ", ["Η"] = "η", ["Θ"] = "θ",
+        ["Ι"] = "ι", ["Κ"] = "κ", ["Λ"] = "λ", ["Μ"] = "μ",
+        ["Ν"] = "ν", ["Ξ"] = "ξ", ["Ο"] = "ο", ["Π"] = "π",
+        ["Ρ"] = "ρ", ["Σ"] = "σ", ["Τ"] = "τ", ["Υ"] = "υ",
+        ["Φ"] = "φ", ["Χ"] = "χ", ["Ψ"] = "ψ", ["Ω"] = "ω"
+    }
+
+    for upper, lower in pairs(greekCase) do
+        clean = clean:gsub(upper, lower)
+    end
+
+    return string.lower(clean)
+end
+
 for index, data in pairs(QualityModule) do
-    if data.Name then
+    if type(index) == "number" and data and data.Name then
         QualityIndex[data.Name] = index
-        QualityIndexLower[string.lower(data.Name)] = index
+        QualityIndexNormalized[NormalizeQualityName(data.Name)] = index
     end
 end
 
--- Accept either the English autocomplete spelling (Xi/Zeta) or the Greek
--- symbols used by the game's Quality table (ξ/ζ), including tier suffixes.
+-- Resolve only entries that actually exist in the game's Quality table.
 local function ResolveQualityTarget(text)
     local cleanText = tostring(text or "")
-    cleanText = cleanText:gsub("^%s+", ""):gsub("%s+$", "")
+        :gsub("^%s+", "")
+        :gsub("%s+$", "")
 
-    local directIndex = QualityIndex[cleanText] or QualityIndexLower[string.lower(cleanText)]
-    if directIndex then
-        return cleanText, directIndex
-    end
+    local index = QualityIndex[cleanText]
+        or QualityIndexNormalized[NormalizeQualityName(cleanText)]
 
-    for name, symbol in pairs(GreekAliases) do
-        if cleanText:sub(1, #name):lower() == name:lower() then
-            local greekName = symbol .. cleanText:sub(#name + 1)
-            local index = QualityIndex[greekName] or QualityIndexLower[string.lower(greekName)]
-            if index then
-                return greekName, index
-            end
-        end
+    if index then
+        return QualityModule[index].Name, index
     end
 
     return cleanText, nil
@@ -756,9 +889,33 @@ local QualityTargetNumber = select(2, ResolveQualityTarget(QualityTarget))
 local MoldTargetNumber = MoldIndex[MoldTarget]
 local ClassTargetNumber = ClassIndex[ClassTarget]
 
+local function GetOrderedNamesFromModule(module)
+    local indexedNames = {}
+
+    for index, data in pairs(module) do
+        if type(index) == "number" and data and data.Name then
+            table.insert(indexedNames, {
+                Index = index,
+                Name = data.Name
+            })
+        end
+    end
+
+    table.sort(indexedNames, function(a, b)
+        return a.Index < b.Index
+    end)
+
+    local names = {}
+    for _, entry in ipairs(indexedNames) do
+        table.insert(names, entry.Name)
+    end
+
+    return names
+end
+
 local TargetOptions = {
     Rarity = GetNamesFromModule(RarityModule),
-    Quality = GetNamesFromModule(QualityModule),
+    Quality = GetOrderedNamesFromModule(QualityModule),
     Mold = GetNamesFromModule(MoldModule),
     Class = GetNamesFromModule(ClassModule)
 }
@@ -802,12 +959,6 @@ local function GetQualityCappedOmniTarget(model, requestedTier)
     end
 
     return math.min(requestedTier, qualityMaxTier)
-end
-
-for _, prefix in ipairs({"Alpha", "Beta", "Delta", "Sigma", "Phi", "Psi", "Omega", "Xi", "Zeta"}) do
-    for _, suffix in ipairs({"-", "", "+", "++"}) do
-        table.insert(TargetOptions.Quality, prefix .. suffix)
-    end
 end
 
 local function MakeCard(x, y, width, height)
@@ -1019,6 +1170,199 @@ local QualityTargetBox = MakeTextBox("Quality", QualityTarget, 216, 82, 188, Tar
         warn("Auto Ascender: unrecognised Quality target:", tostring(text))
     end
     task.defer(RefreshCounts)
+end)
+
+
+-- Quality reference panel: displays the exact ReplicatedStorage Quality
+-- progression in numeric table order and lets the user select a tier.
+local QualityReferenceButton = Instance.new("TextButton")
+QualityReferenceButton.Name = "QualityReferenceButton"
+QualityReferenceButton.Size = UDim2.new(0, 58*UIScale, 0, 17*UIScale)
+QualityReferenceButton.Position = UDim2.new(0, 338*UIScale, 0, 84*UIScale)
+QualityReferenceButton.BackgroundColor3 = Theme.Blue
+QualityReferenceButton.BorderSizePixel = 0
+QualityReferenceButton.Text = "VIEW ORDER"
+QualityReferenceButton.TextColor3 = Theme.Text
+QualityReferenceButton.Font = Enum.Font.GothamBold
+QualityReferenceButton.TextSize = 8*UIScale
+QualityReferenceButton.ZIndex = 5
+QualityReferenceButton.Parent = frame
+AddCorner(QualityReferenceButton, 4)
+
+local QualityReferencePanel = Instance.new("Frame")
+QualityReferencePanel.Name = "QualityReferencePanel"
+QualityReferencePanel.Size = UDim2.new(0, 330*UIScale, 0, 460*UIScale)
+QualityReferencePanel.Position = UDim2.new(0.5, -165*UIScale, 0.5, -230*UIScale)
+QualityReferencePanel.BackgroundColor3 = Theme.Background
+QualityReferencePanel.BorderSizePixel = 0
+QualityReferencePanel.Visible = false
+QualityReferencePanel.ZIndex = 40
+QualityReferencePanel.Parent = gui
+AddCorner(QualityReferencePanel, 12)
+AddStroke(QualityReferencePanel, Theme.Border, 0, 1.4)
+
+local referenceTitle = Instance.new("TextLabel")
+referenceTitle.Size = UDim2.new(1, -55*UIScale, 0, 30*UIScale)
+referenceTitle.Position = UDim2.new(0, 14*UIScale, 0, 10*UIScale)
+referenceTitle.BackgroundTransparency = 1
+referenceTitle.Text = "QUALITY PROGRESSION"
+referenceTitle.TextColor3 = Theme.Text
+referenceTitle.Font = Enum.Font.GothamBold
+referenceTitle.TextSize = 14*UIScale
+referenceTitle.TextXAlignment = Enum.TextXAlignment.Left
+referenceTitle.ZIndex = 41
+referenceTitle.Parent = QualityReferencePanel
+
+local referenceClose = Instance.new("TextButton")
+referenceClose.Size = UDim2.new(0, 28*UIScale, 0, 28*UIScale)
+referenceClose.Position = UDim2.new(1, -38*UIScale, 0, 8*UIScale)
+referenceClose.BackgroundColor3 = Theme.Off
+referenceClose.BorderSizePixel = 0
+referenceClose.Text = "X"
+referenceClose.TextColor3 = Theme.Text
+referenceClose.Font = Enum.Font.GothamBold
+referenceClose.TextSize = 12*UIScale
+referenceClose.ZIndex = 42
+referenceClose.Parent = QualityReferencePanel
+AddCorner(referenceClose, 6)
+
+local referenceHint = Instance.new("TextLabel")
+referenceHint.Size = UDim2.new(1, -28*UIScale, 0, 18*UIScale)
+referenceHint.Position = UDim2.new(0, 14*UIScale, 0, 42*UIScale)
+referenceHint.BackgroundTransparency = 1
+referenceHint.Text = "Ordered by the game's Quality table • click a tier to select"
+referenceHint.TextColor3 = Theme.Secondary
+referenceHint.Font = Enum.Font.Gotham
+referenceHint.TextSize = 9*UIScale
+referenceHint.TextXAlignment = Enum.TextXAlignment.Left
+referenceHint.ZIndex = 41
+referenceHint.Parent = QualityReferencePanel
+
+local referenceSearch = Instance.new("TextBox")
+referenceSearch.Size = UDim2.new(1, -28*UIScale, 0, 30*UIScale)
+referenceSearch.Position = UDim2.new(0, 14*UIScale, 0, 66*UIScale)
+referenceSearch.BackgroundColor3 = Theme.Input
+referenceSearch.BorderSizePixel = 0
+referenceSearch.PlaceholderText = "Search symbol or index..."
+referenceSearch.PlaceholderColor3 = Theme.Muted
+referenceSearch.Text = ""
+referenceSearch.TextColor3 = Theme.Text
+referenceSearch.Font = Enum.Font.GothamMedium
+referenceSearch.TextSize = 11*UIScale
+referenceSearch.ClearTextOnFocus = false
+referenceSearch.ZIndex = 41
+referenceSearch.Parent = QualityReferencePanel
+AddCorner(referenceSearch, 6)
+AddStroke(referenceSearch, Theme.Border, 0.1, 1)
+
+local referenceScroll = Instance.new("ScrollingFrame")
+referenceScroll.Size = UDim2.new(1, -28*UIScale, 1, -112*UIScale)
+referenceScroll.Position = UDim2.new(0, 14*UIScale, 0, 105*UIScale)
+referenceScroll.BackgroundColor3 = Theme.Panel
+referenceScroll.BorderSizePixel = 0
+referenceScroll.ScrollBarThickness = 5*UIScale
+referenceScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+referenceScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+referenceScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+referenceScroll.ZIndex = 41
+referenceScroll.Parent = QualityReferencePanel
+AddCorner(referenceScroll, 7)
+
+local referenceLayout = Instance.new("UIListLayout")
+referenceLayout.Padding = UDim.new(0, 3*UIScale)
+referenceLayout.SortOrder = Enum.SortOrder.LayoutOrder
+referenceLayout.Parent = referenceScroll
+
+local referencePadding = Instance.new("UIPadding")
+referencePadding.PaddingTop = UDim.new(0, 5*UIScale)
+referencePadding.PaddingBottom = UDim.new(0, 5*UIScale)
+referencePadding.PaddingLeft = UDim.new(0, 5*UIScale)
+referencePadding.PaddingRight = UDim.new(0, 5*UIScale)
+referencePadding.Parent = referenceScroll
+
+local referenceRows = {}
+
+local function RefreshQualityReference()
+    local filter = string.lower(referenceSearch.Text or "")
+    local selectedIndex = QualityTargetNumber
+
+    for _, rowData in ipairs(referenceRows) do
+        local indexText = tostring(rowData.Index)
+        local nameText = tostring(rowData.Name)
+        local visible = filter == ""
+            or string.find(string.lower(indexText), filter, 1, true) ~= nil
+            or string.find(string.lower(nameText), filter, 1, true) ~= nil
+
+        rowData.Button.Visible = visible
+        rowData.Button.BackgroundColor3 =
+            (rowData.Index == selectedIndex) and Theme.Green or Theme.Card
+        rowData.Button.Text = string.format("%03d     %s%s",
+            rowData.Index,
+            rowData.Name,
+            (rowData.Index == selectedIndex) and "    • SELECTED" or "")
+    end
+end
+
+local orderedQualityEntries = {}
+for index, data in pairs(QualityModule) do
+    if type(index) == "number" and data and data.Name then
+        table.insert(orderedQualityEntries, {
+            Index = index,
+            Name = data.Name
+        })
+    end
+end
+table.sort(orderedQualityEntries, function(a, b)
+    return a.Index < b.Index
+end)
+
+for _, entry in ipairs(orderedQualityEntries) do
+    local row = Instance.new("TextButton")
+    row.Name = "Quality_" .. tostring(entry.Index)
+    row.Size = UDim2.new(1, -4*UIScale, 0, 29*UIScale)
+    row.BackgroundColor3 = Theme.Card
+    row.BorderSizePixel = 0
+    row.TextColor3 = Theme.Text
+    row.Font = Enum.Font.GothamMedium
+    row.TextSize = 11*UIScale
+    row.TextXAlignment = Enum.TextXAlignment.Left
+    row.LayoutOrder = entry.Index
+    row.ZIndex = 42
+    row.Parent = referenceScroll
+    AddCorner(row, 5)
+
+    local rowPadding = Instance.new("UIPadding")
+    rowPadding.PaddingLeft = UDim.new(0, 9*UIScale)
+    rowPadding.Parent = row
+
+    local rowData = {
+        Index = entry.Index,
+        Name = entry.Name,
+        Button = row
+    }
+    table.insert(referenceRows, rowData)
+
+    row.MouseButton1Click:Connect(function()
+        QualityTargetBox.Text = entry.Name
+        local cleanText, targetNumber = ResolveQualityTarget(entry.Name)
+        QualityTarget = cleanText
+        _G.TargetQuality = cleanText
+        QualityTargetNumber = targetNumber
+        SaveSettings()
+        task.defer(RefreshCounts)
+        RefreshQualityReference()
+        QualityReferencePanel.Visible = false
+    end)
+end
+
+referenceSearch:GetPropertyChangedSignal("Text"):Connect(RefreshQualityReference)
+referenceClose.MouseButton1Click:Connect(function()
+    QualityReferencePanel.Visible = false
+end)
+QualityReferenceButton.MouseButton1Click:Connect(function()
+    referenceSearch.Text = ""
+    RefreshQualityReference()
+    QualityReferencePanel.Visible = not QualityReferencePanel.Visible
 end)
 
 local MoldTargetBox = MakeTextBox("Mold", MoldTarget, 16, 148, 188, TargetOptions.Mold, function(text)
@@ -1249,18 +1593,97 @@ local function getSwordRarityFromText(text)
 end
 
 local function getSwordQualityFromText(text)
-	return FindNamedStatIndex(text, QualityIndex)
+    local plainText = GetPlainSwordInfoText(text)
+    local normalizedText = NormalizeQualityName(plainText)
+    local matchedName, matchedIndex
+
+    -- Search normalized names so uppercase/lowercase Greek variants are
+    -- equivalent. Longest match avoids shorter tiers matching longer ones.
+    for name, index in pairs(QualityIndexNormalized) do
+        if name ~= "" and normalizedText:find(name, 1, true) then
+            if not matchedName or #name > #matchedName then
+                matchedName = name
+                matchedIndex = index
+            end
+        end
+    end
+
+    return matchedIndex
+end
+
+local function WaitForCondition(predicate, timeout, description, interval)
+    local started = os.clock()
+    interval = interval or 0.1
+    repeat
+        local ok, result = pcall(predicate)
+        if ok and result then
+            return true
+        elseif not ok then
+            warn("[Auto Ascender] Wait check failed for " .. tostring(description) .. ": " .. tostring(result))
+        end
+        task.wait(interval)
+    until os.clock() - started >= timeout
+
+    warn("[Auto Ascender] Timed out waiting for " .. tostring(description))
+    return false
+end
+
+local function InvokeServerWithTimeout(timeout, ...)
+    local args = table.pack(...)
+    local finished = false
+    local callOK = false
+    local callResult
+
+    -- InvokeServer yields. Run it separately so a slow server cannot hold the
+    -- movement lock forever. A timed-out request is NOT immediately resent;
+    -- the caller must first inspect replicated machine/bank state.
+    task.spawn(function()
+        callOK, callResult = pcall(function()
+            return RemoteFunction:InvokeServer(table.unpack(args, 1, args.n))
+        end)
+        finished = true
+    end)
+
+    local started = os.clock()
+    while not finished and os.clock() - started < timeout do
+        task.wait(0.05)
+    end
+
+    if not finished then
+        return false, "server response timed out after " .. tostring(timeout) .. "s"
+    end
+    if not callOK then
+        return false, callResult
+    end
+    return true, callResult
 end
 
 local function TP(location)
-	RemoteFunction:InvokeServer("Teleport In Base", location)
-	task.wait(0.25)
+    -- Never allow a stalled InvokeServer response to hold the movement lock.
+    -- Run the yielding remote call separately and return control if the server
+    -- does not answer within the timeout.
+    print("[Auto Ascender] Requesting teleport:", tostring(location))
+
+    local ok, result = InvokeServerWithTimeout(10, "Teleport In Base", location)
+    if not ok then
+        warn("[Auto Ascender] Teleport did not confirm for "
+            .. tostring(location) .. ": " .. tostring(result))
+        return false
+    end
+
+    -- The teleport remote may return nil on success; completion without an
+    -- exception is the success signal, not the remote's return value.
+    task.wait(0.5)
+    print("[Auto Ascender] Teleport request returned:", tostring(location),
+        "server result:", tostring(result))
+    return true
 end
 
 local function ChangeAscenderMode(mode, pickup)
     if pickup then
-        RemoteFunction:InvokeServer("Pickup Ascender")
-        return
+        local ok, result = InvokeServerWithTimeout(12, "Pickup Ascender")
+        if not ok then warn("[Auto Ascender] Pickup Ascender failed:", result) end
+        return ok
     end
     RemoteEvent:FireServer("Set Ascender Mode", mode)
     if mode ~= "" then
@@ -1467,9 +1890,10 @@ local function BankSword()
     end
 
     local swordName = currentSword.Name
-    ChangeAscenderMode(nil, true)
+    local pickedUp = ChangeAscenderMode(nil, true)
+    if not pickedUp then return false end
     task.wait(0.25)
-    TP("Bank")
+    if not TP("Bank") then return false end
     DropSword(swordName)
 
     -- Do not let the Ascender worker select another sword while the previous
@@ -1506,33 +1930,44 @@ local function InsertSwordIntoTranscender(targetSword)
 		return false
 	end
 
-	repeat
-		plr.Character.HumanoidRootPart.CFrame =
-			swordObj.Main.CFrame + Vector3.new(0, 6, 0)
+    local character = plr.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local main = swordObj:FindFirstChild("Main")
+    if not root or not main then return false end
 
-		task.wait(LagPreventionTimeToPickupSwords)
-	until OwnedSwordsFolder:FindFirstChild(targetSword.Name)
+    root.CFrame = main.CFrame + Vector3.new(0, 6, 0)
+    local pickedUp = WaitForOwnedSword(targetSword.Name, 60)
+    if not pickedUp then return false end
 
-	TP("Transcender")
-	DropSword(targetSword.Name)
-
-	return true
+    print("[Auto Ascender] Sword pickup confirmed:", targetSword.Name)
+    print("[Auto Ascender] Next step: teleport to Transcender.")
+    if not TP("Transcender") then return false end
+    print("[Auto Ascender] Teleport call completed; dropping sword into Transcender:", targetSword.Name)
+    DropSword(targetSword.Name)
+    print("[Auto Ascender] Drop Sword remote sent for Transcender:", targetSword.Name)
+    return WaitForCondition(function()
+        return GetCurrentTranscenderSword() ~= nil
+    end, 8, "Transcender insertion: " .. targetSword.Name)
 end
 
 local function PickupTranscender()
-	RemoteFunction:InvokeServer("Pickup Transcender")
-	task.wait(0.5)
+    local ok, result = InvokeServerWithTimeout(12, "Pickup Transcender")
+    if not ok then warn("[Auto Ascender] Pickup Transcender failed:", result) end
+    if ok then task.wait(0.5) end
+    return ok
 end
 
 local function BankTranscenderSword()
-	local currentSword = GetCurrentTranscenderSword()
-
-	PickupTranscender()
-	TP("Bank")
-
-	if currentSword then
-		DropSword(currentSword.Name)
-	end
+    local currentSword = GetCurrentTranscenderSword()
+    if not PickupTranscender() then return false end
+    if not TP("Bank") then return false end
+    if currentSword then
+        DropSword(currentSword.Name)
+        return WaitForCondition(function()
+            return PlrStats.Bank:FindFirstChild(currentSword.Name) ~= nil
+        end, 8, "Transcender sword banking: " .. currentSword.Name)
+    end
+    return true
 end
 
 -- Omniscender ---------------------------------------------------------------
@@ -1670,32 +2105,36 @@ local function InsertSwordIntoOmniscender(targetSword)
     local swordObj = GetSwordObject(targetSword.Name)
     if not swordObj or not swordObj:FindFirstChild("Main") then return false end
 
-    repeat
-        plr.Character.HumanoidRootPart.CFrame = swordObj.Main.CFrame + Vector3.new(0, 6, 0)
-        task.wait(LagPreventionTimeToPickupSwords)
-    until OwnedSwordsFolder:FindFirstChild(targetSword.Name) or not AscendOmniscender
+    local character = plr.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local main = swordObj:FindFirstChild("Main")
+    if not root or not main then return false end
 
-    if not AscendOmniscender then return false end
-    TP("Omniscender")
+    root.CFrame = main.CFrame + Vector3.new(0, 6, 0)
+    local pickedUp = WaitForOwnedSword(targetSword.Name, 60)
+
+    if not AscendOmniscender or not pickedUp then return false end
+    if not TP("Omniscender") then return false end
     DropSword(targetSword.Name)
-
-    local timeout = tick() + 5
-    repeat task.wait(0.1) until #container:GetChildren() > 0 or tick() >= timeout
-    return #container:GetChildren() > 0
+    return WaitForCondition(function()
+        return #container:GetChildren() > 0
+    end, 8, "Omniscender insertion: " .. targetSword.Name)
 end
 
 local function BankOmniscenderSword()
     local currentSword = GetCurrentOmniscenderSword()
     if not currentSword then return false end
-    local result = RemoteFunction:InvokeServer("Pickup Omniscender")
-    if result ~= true then
-        warn("Pickup Omniscender did not return true:", result)
+    local callOK, result = InvokeServerWithTimeout(12, "Pickup Omniscender")
+    if not callOK or result ~= true then
+        warn("Pickup Omniscender did not complete:", result)
         return false
     end
     task.wait(0.25)
-    TP("Bank")
+    if not TP("Bank") then return false end
     DropSword(currentSword.Name)
-    return true
+    return WaitForCondition(function()
+        return PlrStats.Bank:FindFirstChild(currentSword.Name) ~= nil
+    end, 8, "Omniscender sword banking: " .. currentSword.Name)
 end
 
 local function IsOmniWeatherAllowed()
@@ -2012,20 +2451,14 @@ local function TranscendEnchant(enchantName)
 
     RemoteEvent:FireServer("Set Transcender Mode", enchantName)
 
-    while AscendTranscend do
-        task.wait(0.1)
+    local reached = WaitForCondition(function()
+        if not AscendTranscend then return true end
         info = GetSwordInfo(sword)
-        if not info then
-            RemoteEvent:FireServer("Set Transcender Mode", "")
-            return false
-        end
-        if IsEnchantAtOrAboveTarget(GetEnchantValueFromInfo(info, enchantName)) then
-            break
-        end
-    end
+        return info and IsEnchantAtOrAboveTarget(GetEnchantValueFromInfo(info, enchantName))
+    end, 180, "Transcender " .. enchantName .. " target", 0.15)
 
     RemoteEvent:FireServer("Set Transcender Mode", "")
-    if not AscendTranscend then return false end
+    if not AscendTranscend or not reached then return false end
     task.wait(2.25)
     if not AscendTranscend then return false end
     return true
@@ -2061,15 +2494,35 @@ local function InsertSword(targetSword)
 	if not swordObj then
 		return false
 	end
-	repeat
-		plr.Character.HumanoidRootPart.CFrame =
-			swordObj.Main.CFrame + Vector3.new(0, 6, 0)
-		task.wait(LagPreventionTimeToPickupSwords)
-	until OwnedSwordsFolder:FindFirstChild(targetSword.Name) or not enabled
-    if not enabled then return false end
-	TP("Ascender")
-	DropSword(targetSword.Name)
-	return true
+    local character = plr.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local main = swordObj:FindFirstChild("Main")
+    if not root or not main then return false end
+
+    root.CFrame = main.CFrame + Vector3.new(0, 6, 0)
+    local pickedUp = WaitForOwnedSword(targetSword.Name, 60)
+    if not enabled or not pickedUp then
+        if enabled then
+            local names = {}
+            for _, child in ipairs(OwnedSwordsFolder:GetChildren()) do
+                table.insert(names, child.Name)
+                if #names >= 12 then break end
+            end
+            warn("[Auto Ascender] Pickup lookup still missing after 60s for " .. tostring(targetSword.Name)
+                .. ". Inventory folder: " .. OwnedSwordsFolder:GetFullName()
+                .. ". Immediate children: " .. table.concat(names, ", "))
+        end
+        return false
+    end
+    print("[Auto Ascender] Sword pickup confirmed:", targetSword.Name)
+    print("[Auto Ascender] Next step: teleport to Ascender.")
+    if not TP("Ascender") then return false end
+    print("[Auto Ascender] Teleport call completed; dropping sword into Ascender:", targetSword.Name)
+    DropSword(targetSword.Name)
+    print("[Auto Ascender] Drop Sword remote sent for Ascender:", targetSword.Name)
+    return WaitForCondition(function()
+        return GetCurrentSword() ~= nil
+    end, 8, "Ascender insertion: " .. targetSword.Name)
 end
 
 local function Ascend(mode, duration)
@@ -2326,10 +2779,15 @@ local Tasks = {
 		local startTime = tick()
 		LastAscendDataByType["Rarity"] = nil
 		ChangeAscenderMode("Rarity")
-		repeat
-			task.wait(0.1)
-		until (GetCurrentSwordRarity() or 0) >= RarityTargetNumber or not enabled
+        local reached = WaitForCondition(function()
+            return not enabled or (GetCurrentSwordRarity() or 0) >= RarityTargetNumber
+        end, 180, "Rarity target", 0.15)
         if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+        if not reached then
+            ChangeAscenderMode("")
+            WithMovementLock(BankSword)
+            return false
+        end
 		SendAscendWebhook(tick() - startTime, "Rarity", startTime)
         WithMovementLock(BankSword)
         return true
@@ -2354,10 +2812,15 @@ local Tasks = {
 
 		ChangeAscenderMode("Quality")
 
-		repeat
-			task.wait(0.1)
-		until (GetCurrentSwordQuality() or 0) >= QualityTargetNumber or not enabled
+        local reached = WaitForCondition(function()
+            return not enabled or (GetCurrentSwordQuality() or 0) >= QualityTargetNumber
+        end, 180, "Quality target", 0.15)
         if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+        if not reached then
+            ChangeAscenderMode("")
+            WithMovementLock(BankSword)
+            return false
+        end
 
 		SendAscendWebhook(0, "Quality", tick())
 
@@ -2390,10 +2853,15 @@ local Tasks = {
 
 	ChangeAscenderMode("Quality")
 
-	repeat
-		task.wait(0.1)
-	until (GetCurrentSwordQuality() or 0) >= QualityTargetNumber or not enabled
+    local reached = WaitForCondition(function()
+        return not enabled or (GetCurrentSwordQuality() or 0) >= QualityTargetNumber
+    end, 180, "Quality target", 0.15)
     if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+    if not reached then
+        ChangeAscenderMode("")
+        WithMovementLock(BankSword)
+        return false
+    end
 
 	SendAscendWebhook(tick() - startTime, "Quality", startTime)
 
@@ -2421,10 +2889,15 @@ local Tasks = {
 		local startTime = tick()
 		LastAscendDataByType["Mold"] = nil
 		ChangeAscenderMode("Mold")
-		repeat
-			task.wait(0.1)
-		until (GetCurrentSwordMold() or 0) >= MoldTargetNumber or not enabled
+        local reached = WaitForCondition(function()
+            return not enabled or (GetCurrentSwordMold() or 0) >= MoldTargetNumber
+        end, 180, "Mold target", 0.15)
         if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+        if not reached then
+            ChangeAscenderMode("")
+            WithMovementLock(BankSword)
+            return false
+        end
 		SendAscendWebhook(tick() - startTime, "Mold", startTime)
 	    		WithMovementLock(function()
 					BankSword()
@@ -2449,10 +2922,15 @@ local Tasks = {
 			return false
 		end
 		ChangeAscenderMode("Class")
-		repeat
-			task.wait(0.1)
-		until (GetCurrentSwordClass() or 0) >= ClassTargetNumber or not enabled
+        local reached = WaitForCondition(function()
+            return not enabled or (GetCurrentSwordClass() or 0) >= ClassTargetNumber
+        end, 180, "Class target", 0.15)
         if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+        if not reached then
+            ChangeAscenderMode("")
+            WithMovementLock(BankSword)
+            return false
+        end
 	    		WithMovementLock(function()
 					BankSword()
 				end)
@@ -2465,7 +2943,6 @@ local Tasks = {
 	    end
 	    for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
 	    	if not CompletedTimedAscends.Enchant[sword.Name] then
-	    		CompletedTimedAscends.Enchant[sword.Name] = true
 	    		local inserted = WithMovementLock(function()
 					return InsertSword(sword)
 				end)
@@ -2475,10 +2952,11 @@ local Tasks = {
 				end
 	    		Ascend("Enchant", _G.EnchantTime)
                 if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
-	    		WithMovementLock(function()
-					BankSword()
-				end)
-	    		return true
+            local banked = WithMovementLock(BankSword)
+            if banked then
+                CompletedTimedAscends.Enchant[sword.Name] = true
+            end
+            return banked
 	    	end
 	    end
 	    return false
@@ -2490,7 +2968,6 @@ local Tasks = {
 	    end
 	    for _, sword in ipairs(PlrStats.Bank:GetChildren()) do
 	    	if not CompletedTimedAscends.Level[sword.Name] then
-	    		CompletedTimedAscends.Level[sword.Name] = true
 	    		local inserted = WithMovementLock(function()
 					return InsertSword(sword)
 				end)
@@ -2500,10 +2977,11 @@ local Tasks = {
 				end
 	    		Ascend("Level", _G.LevelTime)
                 if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
-	    		WithMovementLock(function()
-					BankSword()
-				end)
-	    		return true
+            local banked = WithMovementLock(BankSword)
+            if banked then
+                CompletedTimedAscends.Level[sword.Name] = true
+            end
+            return banked
 	    	end
 	    end
 	    return false
@@ -2670,20 +3148,27 @@ RefreshCounts = function()
 end
 
 PlrStats.Bank.ChildAdded:Connect(function()
-	task.wait(0.5)
-	RefreshCounts()
+    task.wait(0.5)
+    local ok, err = pcall(RefreshCounts)
+    if not ok then warn("[Auto Ascender] Bank-added refresh failed:", err) end
 end)
 
 PlrStats.Bank.ChildRemoved:Connect(function()
-	task.wait(0.2)
-	RefreshCounts()
+    task.wait(0.35)
+    local ok, err = pcall(RefreshCounts)
+    if not ok then warn("[Auto Ascender] Bank-removed refresh failed:", err) end
 end)
 
 task.spawn(function()
-	while gui.Parent do
-		RefreshCounts()
-		task.wait(0.25)
-	end
+    while gui.Parent do
+        local ok, err = pcall(RefreshCounts)
+        if not ok then
+            warn("[Auto Ascender] UI count refresh failed:", err)
+        end
+        -- The bank events also trigger refreshes; a slower fallback scan
+        -- avoids repeatedly walking every sword during network/replication lag.
+        task.wait(1)
+    end
 end)
 
 task.spawn(function()
@@ -2694,7 +3179,12 @@ task.spawn(function()
 
                 local taskFunction = Tasks[taskName]
                 if taskFunction then
-                    local completed = taskFunction()
+                    local callOK, completed = xpcall(taskFunction, debug.traceback)
+                    if not callOK then
+                        warn("[Auto Ascender] " .. tostring(taskName) .. " worker error; continuing after recovery delay:\n" .. tostring(completed))
+                        task.wait(1.5)
+                        completed = false
+                    end
                     if completed then
                         -- Allow the bank/UI replication to settle before the next
                         -- task scans for the next sword.
@@ -2718,10 +3208,14 @@ end)
 task.spawn(function()
     while true do
         if AscendTranscend then
-            RunTranscender()
+            local ok, err = xpcall(RunTranscender, debug.traceback)
+            if not ok then
+                warn("[Auto Ascender] Transcender worker error; retrying:\n" .. tostring(err))
+                task.wait(1.5)
+            end
         end
 
-        task.wait(0.1)
+        task.wait(0.25)
     end
 end)
 
@@ -2731,8 +3225,12 @@ end)
 task.spawn(function()
     while true do
         if AscendOmniscender then
-            RunOmniscender()
+            local ok, err = xpcall(RunOmniscender, debug.traceback)
+            if not ok then
+                warn("[Auto Ascender] Omniscender worker error; retrying:\n" .. tostring(err))
+                task.wait(1.5)
+            end
         end
-        task.wait(0.1)
+        task.wait(0.25)
     end
 end)
