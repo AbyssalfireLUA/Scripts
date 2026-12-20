@@ -29,8 +29,8 @@ _G.OmniscenderEnabled = false
 
 _G.Order = {
 	"Rarity",
-	"Quality",
 	"Mold",
+	"Quality",
 	"Enchant",
 	"Class",
 	"Level"
@@ -169,6 +169,8 @@ local GreekAliases = {
 	Phi = "Φ",
 	Psi = "Ψ",
 	Omega = "Ω",
+    Xi = "ξ",
+    Zeta = "ζ",
 }
 local function WithMovementLock(callback)
 	while MovementBusy do
@@ -707,8 +709,36 @@ for index, data in pairs(RarityModule) do
 end
 
 local QualityIndex = {}
+local QualityIndexLower = {}
 for index, data in pairs(QualityModule) do
-    QualityIndex[data.Name] = index
+    if data.Name then
+        QualityIndex[data.Name] = index
+        QualityIndexLower[string.lower(data.Name)] = index
+    end
+end
+
+-- Accept either the English autocomplete spelling (Xi/Zeta) or the Greek
+-- symbols used by the game's Quality table (ξ/ζ), including tier suffixes.
+local function ResolveQualityTarget(text)
+    local cleanText = tostring(text or "")
+    cleanText = cleanText:gsub("^%s+", ""):gsub("%s+$", "")
+
+    local directIndex = QualityIndex[cleanText] or QualityIndexLower[string.lower(cleanText)]
+    if directIndex then
+        return cleanText, directIndex
+    end
+
+    for name, symbol in pairs(GreekAliases) do
+        if cleanText:sub(1, #name):lower() == name:lower() then
+            local greekName = symbol .. cleanText:sub(#name + 1)
+            local index = QualityIndex[greekName] or QualityIndexLower[string.lower(greekName)]
+            if index then
+                return greekName, index
+            end
+        end
+    end
+
+    return cleanText, nil
 end
 
 local MoldIndex = {}
@@ -722,7 +752,7 @@ for index, data in pairs(ClassModule) do
 end
 
 local RarityTargetNumber = RarityIndex[RarityTarget]
-local QualityTargetNumber = QualityIndex[QualityTarget]
+local QualityTargetNumber = select(2, ResolveQualityTarget(QualityTarget))
 local MoldTargetNumber = MoldIndex[MoldTarget]
 local ClassTargetNumber = ClassIndex[ClassTarget]
 
@@ -774,7 +804,7 @@ local function GetQualityCappedOmniTarget(model, requestedTier)
     return math.min(requestedTier, qualityMaxTier)
 end
 
-for _, prefix in ipairs({"Alpha", "Beta", "Delta", "Sigma", "Phi", "Psi", "Omega"}) do
+for _, prefix in ipairs({"Alpha", "Beta", "Delta", "Sigma", "Phi", "Psi", "Omega", "Xi", "Zeta"}) do
     for _, suffix in ipairs({"-", "", "+", "++"}) do
         table.insert(TargetOptions.Quality, prefix .. suffix)
     end
@@ -974,14 +1004,20 @@ local RarityTargetBox = MakeTextBox("Rarity", RarityTarget, 16, 82, 188, TargetO
     task.defer(RefreshCounts)
 end)
 
-local QualityTargetBox = MakeTextBox("Quality", QualityTarget, 216, 82, 188, TargetOptions.Quality, function(text)
-    local cleanText = text
-    for name, symbol in pairs(GreekAliases) do
-        cleanText = cleanText:gsub("^"..name, symbol)
-    end
+local QualityTargetBox = MakeTextBox("Quality", QualityTarget, 216, 82, 188, TargetOptions.Quality, function(text, box)
+    local cleanText, targetNumber = ResolveQualityTarget(text)
     QualityTarget = cleanText
     _G.TargetQuality = cleanText
-    QualityTargetNumber = QualityIndex[cleanText]
+    QualityTargetNumber = targetNumber
+
+    -- Keep the displayed value in the same canonical format as the Quality table.
+    if box and targetNumber then
+        box.Text = cleanText
+    end
+
+    if cleanText ~= "" and not targetNumber then
+        warn("Auto Ascender: unrecognised Quality target:", tostring(text))
+    end
     task.defer(RefreshCounts)
 end)
 
