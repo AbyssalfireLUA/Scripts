@@ -831,24 +831,14 @@ local QualityIndexNormalized = {}
 -- Normalise only case and formatting. The actual valid Quality names and
 -- their indices always come from ReplicatedStorage.Tables.Quality.
 local function NormalizeQualityName(value)
-    local clean = tostring(value or "")
+    -- Preserve case and the exact Greek glyph: the Quality table contains
+    -- distinct uppercase/lowercase tiers (for example Ω and ω).
+    -- Only remove RichText/spacing noise and canonicalize the Ohm sign.
+    return tostring(value or "")
         :gsub("<[^>]->", "")
+        :gsub("&nbsp;", " ")
         :gsub("%s+", "")
-
-    local greekCase = {
-        ["Α"] = "α", ["Β"] = "β", ["Γ"] = "γ", ["Δ"] = "δ",
-        ["Ε"] = "ε", ["Ζ"] = "ζ", ["Η"] = "η", ["Θ"] = "θ",
-        ["Ι"] = "ι", ["Κ"] = "κ", ["Λ"] = "λ", ["Μ"] = "μ",
-        ["Ν"] = "ν", ["Ξ"] = "ξ", ["Ο"] = "ο", ["Π"] = "π",
-        ["Ρ"] = "ρ", ["Σ"] = "σ", ["Τ"] = "τ", ["Υ"] = "υ",
-        ["Φ"] = "φ", ["Χ"] = "χ", ["Ψ"] = "ψ", ["Ω"] = "ω"
-    }
-
-    for upper, lower in pairs(greekCase) do
-        clean = clean:gsub(upper, lower)
-    end
-
-    return string.lower(clean)
+        :gsub("Ω", "Ω")
 end
 
 for index, data in pairs(QualityModule) do
@@ -1594,16 +1584,22 @@ end
 
 local function getSwordQualityFromText(text)
     local plainText = GetPlainSwordInfoText(text)
-    local normalizedText = NormalizeQualityName(plainText)
-    local matchedName, matchedIndex
+        :gsub("Ω", "Ω") -- Ohm sign -> Greek capital Omega
 
-    -- Search normalized names so uppercase/lowercase Greek variants are
-    -- equivalent. Longest match avoids shorter tiers matching longer ones.
-    for name, index in pairs(QualityIndexNormalized) do
-        if name ~= "" and normalizedText:find(name, 1, true) then
-            if not matchedName or #name > #matchedName then
-                matchedName = name
-                matchedIndex = index
+    local matchedName = nil
+    local matchedIndex = nil
+
+    -- Match exact Quality-module symbols. Do not lowercase Greek letters:
+    -- the module intentionally distinguishes Ω tiers from ω tiers.
+    for index, data in pairs(QualityModule) do
+        if type(index) == "number" and type(data) == "table"
+            and type(data.Name) == "string" then
+            local qualityName = data.Name:gsub("Ω", "Ω")
+            if qualityName ~= "" and plainText:find(qualityName, 1, true) then
+                if not matchedName or #qualityName > #matchedName then
+                    matchedName = qualityName
+                    matchedIndex = index
+                end
             end
         end
     end
@@ -1936,6 +1932,12 @@ local function InsertSwordIntoTranscender(targetSword)
     if not root or not main then return false end
 
     root.CFrame = main.CFrame + Vector3.new(0, 6, 0)
+    task.wait(0.15)
+
+    -- Do not fire the broad Click Pickup remote here. The proximity pickup
+    -- is allowed to collect only the sword we moved above; then verify that
+    -- exact sword appears in the owned inventory before moving to the machine.
+
     local pickedUp = WaitForOwnedSword(targetSword.Name, 60)
     if not pickedUp then return false end
 
@@ -2111,6 +2113,12 @@ local function InsertSwordIntoOmniscender(targetSword)
     if not root or not main then return false end
 
     root.CFrame = main.CFrame + Vector3.new(0, 6, 0)
+    task.wait(0.15)
+
+    -- Do not fire the broad Click Pickup remote here. The proximity pickup
+    -- is allowed to collect only the sword we moved above; then verify that
+    -- exact sword appears in the owned inventory before moving to the machine.
+
     local pickedUp = WaitForOwnedSword(targetSword.Name, 60)
 
     if not AscendOmniscender or not pickedUp then return false end
@@ -2439,29 +2447,59 @@ end
 
 local function TranscendEnchant(enchantName)
     if not AscendTranscend then return false end
+
     local sword = GetCurrentTranscenderSword()
     if not sword then return false end
 
-    local info = GetSwordInfo(sword)
-    if not info then return false end
+    -- Always reacquire the sword's live UI data. The Transcender can rebuild
+    -- its SwordBox after changing an enchant, so retaining an old ItemInfo
+    -- reference can make the next enchant appear to never reach its target.
+    local function ReadCurrentEnchant()
+        local currentSword = GetCurrentTranscenderSword()
+        if not currentSword or currentSword.Name ~= sword.Name then
+            return nil
+        end
+        local currentInfo = GetSwordInfo(currentSword)
+        return currentInfo and GetEnchantValueFromInfo(currentInfo, enchantName) or nil
+    end
 
-    if IsEnchantAtOrAboveTarget(GetEnchantValueFromInfo(info, enchantName)) then
+    local initialValue = ReadCurrentEnchant()
+    if IsEnchantAtOrAboveTarget(initialValue) then
+        print("[Auto Ascender] Transcender", enchantName, "already meets target:", tostring(initialValue))
         return true
     end
 
+    -- Clear any previous mode and allow the server to process the transition
+    -- before selecting the next enchant. This is especially important between
+    -- Enchant1 and Enchant2, where back-to-back mode events can be lost.
+    RemoteEvent:FireServer("Set Transcender Mode", "")
+    task.wait(0.4)
+    if not AscendTranscend then return false end
+
+    print("[Auto Ascender] Starting Transcender", enchantName,
+        "current:", tostring(ReadCurrentEnchant()), "target:", tostring(TranscendTarget))
     RemoteEvent:FireServer("Set Transcender Mode", enchantName)
 
     local reached = WaitForCondition(function()
         if not AscendTranscend then return true end
-        info = GetSwordInfo(sword)
-        return info and IsEnchantAtOrAboveTarget(GetEnchantValueFromInfo(info, enchantName))
+        local value = ReadCurrentEnchant()
+        return IsEnchantAtOrAboveTarget(value)
     end, 180, "Transcender " .. enchantName .. " target", 0.15)
 
+    -- Stop the active roll mode whether it succeeded, timed out, or was
+    -- disabled. Do not bank a sword if one of its requested enchants failed.
     RemoteEvent:FireServer("Set Transcender Mode", "")
-    if not AscendTranscend or not reached then return false end
-    task.wait(2.25)
-    if not AscendTranscend then return false end
-    return true
+    task.wait(0.35)
+
+    if not AscendTranscend or not reached then
+        warn("[Auto Ascender] Transcender stopped on", enchantName,
+            "; latest value:", tostring(ReadCurrentEnchant()),
+            "; target:", tostring(TranscendTarget))
+        return false
+    end
+
+    task.wait(1.5)
+    return AscendTranscend
 end
 
 local function GetWeatherNames()
@@ -2500,16 +2538,25 @@ local function InsertSword(targetSword)
     if not root or not main then return false end
 
     root.CFrame = main.CFrame + Vector3.new(0, 6, 0)
+    task.wait(0.15)
+
+    -- Do not fire the broad Click Pickup remote here. The proximity pickup
+    -- is allowed to collect only the sword we moved above; then verify that
+    -- exact sword appears in the owned inventory before moving to the machine.
+
     local pickedUp = WaitForOwnedSword(targetSword.Name, 60)
     if not enabled or not pickedUp then
         if enabled then
             local names = {}
-            for _, child in ipairs(OwnedSwordsFolder:GetChildren()) do
-                table.insert(names, child.Name)
-                if #names >= 12 then break end
+            local currentFolder = GetOwnedSwordsFolder()
+            if currentFolder then
+                for _, child in ipairs(currentFolder:GetChildren()) do
+                    table.insert(names, child.Name)
+                    if #names >= 12 then break end
+                end
             end
             warn("[Auto Ascender] Pickup lookup still missing after 60s for " .. tostring(targetSword.Name)
-                .. ". Inventory folder: " .. OwnedSwordsFolder:GetFullName()
+                .. ". Inventory folder: " .. (currentFolder and currentFolder:GetFullName() or "NOT FOUND")
                 .. ". Immediate children: " .. table.concat(names, ", "))
         end
         return false
@@ -2746,9 +2793,20 @@ local function RunTranscender()
     end
 	end
 
-	for _, enchant in ipairs({"Enchant1", "Enchant2", "Enchant3"}) do
-        if not AscendTranscend then break end
-        TranscendEnchant(enchant)
+    for _, enchant in ipairs({"Enchant1", "Enchant2", "Enchant3"}) do
+        if not AscendTranscend then
+            RemoteEvent:FireServer("Set Transcender Mode", "")
+            return false
+        end
+
+        local completed = TranscendEnchant(enchant)
+        if not completed then
+            -- Leave the sword in the Transcender. The next worker pass will
+            -- re-check completed enchants and resume at the first unfinished
+            -- one instead of incorrectly banking a partially transcended sword.
+            RemoteEvent:FireServer("Set Transcender Mode", "")
+            return false
+        end
     end
 
     RemoteEvent:FireServer("Set Transcender Mode", "")
