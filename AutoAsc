@@ -920,12 +920,24 @@ local OmniTierOptions = {
     "Emerald",
     "Ruby",
     "Amethyst",
-    "Diamond"
+    "Diamond",
+    "Opal",
+    "Crystal"
 }
 
 local OmniTierIndex = {}
 for tier, tierName in ipairs(OmniTierOptions) do
     OmniTierIndex[string.lower(tierName)] = tier
+end
+
+-- The game module remains authoritative for the actual maximum tier and
+-- quality requirements. The UI list now exposes tiers 1-10 (through Crystal).
+if OmniscenderModule.MAX_TIER < #OmniTierOptions then
+    warn(string.format(
+        "[Auto Ascender] Omniscender module currently supports tier %d, but the UI includes tier %d (Crystal). Higher targets will remain capped by the game module.",
+        OmniscenderModule.MAX_TIER,
+        #OmniTierOptions
+    ))
 end
 
 local function ParseOmniTarget(text)
@@ -1622,6 +1634,39 @@ local function WaitForCondition(predicate, timeout, description, interval)
 
     warn("[Auto Ascender] Timed out waiting for " .. tostring(description))
     return false
+end
+
+-- RNG-based Ascender targets intentionally have no time limit. Keep the same
+-- sword in the machine until its target is reached, the user disables the
+-- worker, or the sword has genuinely disappeared from the Ascender.
+local function WaitForAscenderTarget(predicate, description, interval)
+    interval = interval or 0.15
+    local missingSince = nil
+
+    while true do
+        if not enabled then
+            return false, "disabled"
+        end
+
+        local sword = GetCurrentSword()
+        if sword then
+            missingSince = nil
+            local ok, result = pcall(predicate)
+            if ok and result then
+                return true, "reached"
+            elseif not ok then
+                warn("[Auto Ascender] Target check failed for " .. tostring(description) .. ": " .. tostring(result))
+            end
+        else
+            missingSince = missingSince or os.clock()
+            if os.clock() - missingSince >= 10 then
+                warn("[Auto Ascender] Stopping " .. tostring(description) .. " wait: sword has been missing from the Ascender for 10 seconds")
+                return false, "missing"
+            end
+        end
+
+        task.wait(interval)
+    end
 end
 
 local function InvokeServerWithTimeout(timeout, ...)
@@ -2837,13 +2882,14 @@ local Tasks = {
 		local startTime = tick()
 		LastAscendDataByType["Rarity"] = nil
 		ChangeAscenderMode("Rarity")
-        local reached = WaitForCondition(function()
-            return not enabled or (GetCurrentSwordRarity() or 0) >= RarityTargetNumber
-        end, 180, "Rarity target", 0.15)
-        if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+        local reached, reason = WaitForAscenderTarget(function()
+            return (GetCurrentSwordRarity() or 0) >= RarityTargetNumber
+        end, "Rarity target", 0.15)
         if not reached then
             ChangeAscenderMode("")
-            WithMovementLock(BankSword)
+            if reason == "disabled" and GetCurrentSword() then
+                WithMovementLock(BankSword)
+            end
             return false
         end
 		SendAscendWebhook(tick() - startTime, "Rarity", startTime)
@@ -2870,13 +2916,14 @@ local Tasks = {
 
 		ChangeAscenderMode("Quality")
 
-        local reached = WaitForCondition(function()
-            return not enabled or (GetCurrentSwordQuality() or 0) >= QualityTargetNumber
-        end, 180, "Quality target", 0.15)
-        if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+        local reached, reason = WaitForAscenderTarget(function()
+            return (GetCurrentSwordQuality() or 0) >= QualityTargetNumber
+        end, "Quality target", 0.15)
         if not reached then
             ChangeAscenderMode("")
-            WithMovementLock(BankSword)
+            if reason == "disabled" and GetCurrentSword() then
+                WithMovementLock(BankSword)
+            end
             return false
         end
 
@@ -2911,13 +2958,14 @@ local Tasks = {
 
 	ChangeAscenderMode("Quality")
 
-    local reached = WaitForCondition(function()
-        return not enabled or (GetCurrentSwordQuality() or 0) >= QualityTargetNumber
-    end, 180, "Quality target", 0.15)
-    if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+    local reached, reason = WaitForAscenderTarget(function()
+        return (GetCurrentSwordQuality() or 0) >= QualityTargetNumber
+    end, "Quality target", 0.15)
     if not reached then
         ChangeAscenderMode("")
-        WithMovementLock(BankSword)
+        if reason == "disabled" and GetCurrentSword() then
+            WithMovementLock(BankSword)
+        end
         return false
     end
 
@@ -2947,13 +2995,14 @@ local Tasks = {
 		local startTime = tick()
 		LastAscendDataByType["Mold"] = nil
 		ChangeAscenderMode("Mold")
-        local reached = WaitForCondition(function()
-            return not enabled or (GetCurrentSwordMold() or 0) >= MoldTargetNumber
-        end, 180, "Mold target", 0.15)
-        if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+        local reached, reason = WaitForAscenderTarget(function()
+            return (GetCurrentSwordMold() or 0) >= MoldTargetNumber
+        end, "Mold target", 0.15)
         if not reached then
             ChangeAscenderMode("")
-            WithMovementLock(BankSword)
+            if reason == "disabled" and GetCurrentSword() then
+                WithMovementLock(BankSword)
+            end
             return false
         end
 		SendAscendWebhook(tick() - startTime, "Mold", startTime)
@@ -2980,13 +3029,14 @@ local Tasks = {
 			return false
 		end
 		ChangeAscenderMode("Class")
-        local reached = WaitForCondition(function()
-            return not enabled or (GetCurrentSwordClass() or 0) >= ClassTargetNumber
-        end, 180, "Class target", 0.15)
-        if not enabled then ChangeAscenderMode(""); WithMovementLock(BankSword); return false end
+        local reached, reason = WaitForAscenderTarget(function()
+            return (GetCurrentSwordClass() or 0) >= ClassTargetNumber
+        end, "Class target", 0.15)
         if not reached then
             ChangeAscenderMode("")
-            WithMovementLock(BankSword)
+            if reason == "disabled" and GetCurrentSword() then
+                WithMovementLock(BankSword)
+            end
             return false
         end
 	    		WithMovementLock(function()
