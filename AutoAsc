@@ -1636,39 +1636,6 @@ local function WaitForCondition(predicate, timeout, description, interval)
     return false
 end
 
--- RNG-based Ascender targets intentionally have no time limit. Keep the same
--- sword in the machine until its target is reached, the user disables the
--- worker, or the sword has genuinely disappeared from the Ascender.
-local function WaitForAscenderTarget(predicate, description, interval)
-    interval = interval or 0.15
-    local missingSince = nil
-
-    while true do
-        if not enabled then
-            return false, "disabled"
-        end
-
-        local sword = GetCurrentSword()
-        if sword then
-            missingSince = nil
-            local ok, result = pcall(predicate)
-            if ok and result then
-                return true, "reached"
-            elseif not ok then
-                warn("[Auto Ascender] Target check failed for " .. tostring(description) .. ": " .. tostring(result))
-            end
-        else
-            missingSince = missingSince or os.clock()
-            if os.clock() - missingSince >= 10 then
-                warn("[Auto Ascender] Stopping " .. tostring(description) .. " wait: sword has been missing from the Ascender for 10 seconds")
-                return false, "missing"
-            end
-        end
-
-        task.wait(interval)
-    end
-end
-
 local function InvokeServerWithTimeout(timeout, ...)
     local args = table.pack(...)
     local finished = false
@@ -1803,6 +1770,32 @@ end
 local function GetCurrentSword()
 	return PlrStats.Ascender:GetChildren()[1]
 end
+
+-- RNG-based Ascender targets intentionally have no time limit. Keep the same
+-- sword in the machine until its target is reached, the user disables the
+-- worker, or the sword has genuinely disappeared from the Ascender.
+local function WaitForAscenderTarget(predicate, description, interval)
+    interval = interval or 0.15
+
+    -- Do not use an elapsed-time or temporary-missing-sword timeout here.
+    -- The Ascender can briefly replicate an empty slot while a roll updates.
+    -- Keep waiting for the same sword/target until the user disables the worker.
+    while enabled do
+        if GetCurrentSword() then
+            local ok, result = pcall(predicate)
+            if ok and result then
+                return true, "reached"
+            elseif not ok then
+                warn("[Auto Ascender] Target check failed for " .. tostring(description) .. ": " .. tostring(result))
+            end
+        end
+
+        task.wait(interval)
+    end
+
+    return false, "disabled"
+end
+
 
 local function GetCurrentSwordRarity()
 	local info = GetSwordInfo(GetCurrentSword())
