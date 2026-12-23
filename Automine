@@ -1,4 +1,5 @@
 
+
 --[[
     v1.2.1
 ]]
@@ -987,7 +988,7 @@ gui.Parent = PlayerGui
 
 local frame = Instance.new("Frame")
 frame.Name = "Main"
-frame.Size = UDim2.fromOffset(220, 201)
+frame.Size = UDim2.fromOffset(220, 232)
 frame.Position = UDim2.new(0.5, -110, 0.72, 0)
 frame.BackgroundColor3 = Color3.fromRGB(25, 27, 38)
 frame.BorderSizePixel = 0
@@ -1066,6 +1067,28 @@ batchToggle.Parent = frame
 local batchToggleCorner = Instance.new("UICorner")
 batchToggleCorner.CornerRadius = UDim.new(0, 6)
 batchToggleCorner.Parent = batchToggle
+
+-- Golem farming controls (ported from Enchant Farmer Pro).
+local golemRadius = 100
+local golemEnabled = false
+local golemButton = batchToggle:Clone()
+golemButton.Name = "GolemFarm"
+golemButton.Position = UDim2.fromOffset(8, 174)
+golemButton.Text = "GOLEM FARM: OFF"
+golemButton.BackgroundColor3 = Color3.fromRGB(57, 61, 78)
+golemButton.Parent = frame
+
+local golemRadiusLabel = status and status:Clone() or Instance.new("TextLabel")
+golemRadiusLabel.Name = "GolemRadiusLabel"
+golemRadiusLabel.Position = UDim2.fromOffset(10, 201)
+golemRadiusLabel.Size = UDim2.fromOffset(126, 24)
+golemRadiusLabel.BackgroundTransparency = 1
+golemRadiusLabel.Text = ""
+golemRadiusLabel.TextColor3 = Color3.fromRGB(190, 195, 210)
+golemRadiusLabel.TextSize = 11
+golemRadiusLabel.TextXAlignment = Enum.TextXAlignment.Left
+golemRadiusLabel.Parent = frame
+
 
 caveButton = Instance.new("TextButton")
 caveButton.Name = "CaveScannerToggle"
@@ -1237,7 +1260,7 @@ filtersButtonCorner.Parent = filtersButton
 status = Instance.new("TextLabel")
 status.Name = "Status"
 status.Size = UDim2.new(1, -16, 0, 16)
-status.Position = UDim2.fromOffset(8, 174)
+status.Position = UDim2.fromOffset(8, 204)
 status.BackgroundTransparency = 1
 status.Text = "Idle | Radius: " .. SCAN_RADIUS
 status.TextColor3 = Color3.fromRGB(184, 187, 202)
@@ -1527,6 +1550,178 @@ local function setUIState()
         batchToggle.BackgroundColor3 = batchModeEnabled and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
     end
 end
+
+-- Golem Farm runs independently of the mining worker.
+local encounter = nil
+local nextGolemScan = 0
+local golemNotice = status:Clone()
+golemNotice.Name = "GolemStatus"
+golemNotice.Size = UDim2.fromOffset(312, 26)
+golemNotice.Position = UDim2.new(0.5, -156, 0, 6)
+golemNotice.TextSize = 12
+golemNotice.TextXAlignment = Enum.TextXAlignment.Center
+golemNotice.BackgroundColor3 = frame.BackgroundColor3
+golemNotice.BackgroundTransparency = 0.1
+golemNotice.ZIndex = 10
+golemNotice.Visible = false
+golemNotice.Parent = gui
+
+local function showGolem(label, detail)
+    golemNotice.Text = "Golem Farm | " .. (detail or label)
+    golemButton.Text = "GOLEM FARM: " .. label
+    golemButton.BackgroundColor3 = golemEnabled and Color3.fromRGB(45, 132, 91) or Color3.fromRGB(57, 61, 78)
+end
+
+-- Golem attacks use the server-provided ID on each Golem's HumanoidRootPart.
+-- No camera movement, character movement, or manual clicking is required.
+local function getGolemId(model)
+    local part = model and model:FindFirstChild("HumanoidRootPart")
+    if not part then return nil end
+    local id = part:GetAttribute("ID")
+    if type(id) ~= "string" or id == "" then return nil end
+    return id
+end
+
+local function finishGolem(label)
+    encounter = nil
+    nextGolemScan = os.clock() + 0.5
+    showGolem(golemEnabled and (label or "ON") or "OFF")
+end
+
+golemButton.MouseButton1Click:Connect(function()
+    golemEnabled = not golemEnabled
+    finishGolem()
+end)
+showGolem("OFF")
+
+local function readGolem(model, folder, origin)
+    if model.Parent ~= folder or model.Name ~= "Golem" or not model:IsA("Model") then return end
+    local stats = model:FindFirstChild("HP")
+    local health = stats and stats:FindFirstChild("Health")
+    if not health or not (health:IsA("NumberValue") or health:IsA("IntValue")) then return end
+    local part = model:FindFirstChild("HumanoidRootPart")
+    if not part or not part:IsA("BasePart") then return nil, health.Value end
+    return part, health.Value, (part.Position - origin).Magnitude
+end
+
+local function hasGolemLineOfSight(origin, targetPart, targetModel, character)
+    local direction = targetPart.Position - origin
+    if direction.Magnitude <= 0.01 then return true end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character}
+    params.IgnoreWater = true
+
+    local result = workspace:Raycast(origin, direction, params)
+    -- The ray must hit the selected Golem itself. Anything else blocks the attack.
+    return result ~= nil and result.Instance ~= nil
+        and result.Instance:IsDescendantOf(targetModel)
+end
+
+local function chooseGolem(folder, position, character)
+    local chosen, best, closest, named = nil, math.huge, math.huge, 0
+    for _, model in ipairs(folder:GetChildren()) do
+        if model.Name == "Golem" then
+            named = named + 1
+            local part, hp, distance = readGolem(model, folder, position)
+            if part and hp > 0 then
+                closest = math.min(closest, distance)
+                if distance <= golemRadius and distance < best
+                    and hasGolemLineOfSight(position, part, model, character) then
+                    chosen, best = model, distance
+                end
+            end
+        end
+    end
+    return chosen, closest, named
+end
+
+local function golemStep(now)
+    if not golemEnabled or now < nextGolemScan then return false end
+
+    local folder = workspace:FindFirstChild("NPCs")
+    local character = LocalPlayer.Character
+    local root = getRoot()
+    local human = character and character:FindFirstChildOfClass("Humanoid")
+    if not folder or not root or not human or human.Health <= 0 then
+        finishGolem(not folder and "NPCs missing" or "Waiting for player")
+        return false
+    end
+
+    -- Re-evaluate every cycle: never stay locked to an older, farther Golem.
+    local target, closest, named = chooseGolem(folder, root.Position, character)
+    if not target then
+        encounter = nil
+        local report = "No visible Golems"
+        if closest < math.huge then
+            report = string.format("No visible target | Nearest %.1f studs", closest)
+        elseif named > 0 then
+            report = "No live Golems with a root part"
+        end
+        showGolem("ON", report)
+        nextGolemScan = now + 0.2
+        return false
+    end
+
+    local part, hp = readGolem(target, folder, root.Position)
+    local id = getGolemId(target)
+    if not id then
+        warn("[Golem Farm] Golem is missing HumanoidRootPart ID:", target:GetFullName())
+        showGolem("ON", "Missing golem ID | Skipping")
+        nextGolemScan = now + 0.5
+        return false
+    end
+
+    if not encounter or encounter.model ~= target then
+        encounter = {model = target, id = id, index = (encounter and encounter.index or 0) + 1}
+    else
+        encounter.id = id
+    end
+
+    -- Recheck visibility immediately before sending, so a newly placed wall
+    -- or another obstruction prevents the remote attack.
+    if not hasGolemLineOfSight(root.Position, part, target, character) then
+        nextGolemScan = now + 0.1
+        return false
+    end
+
+    local ok, err = pcall(function()
+        Remote:FireServer("Mine Golem", id)
+    end)
+    if not ok then
+        warn("[Golem Farm] Mine Golem remote failed:", err)
+        encounter = nil
+        showGolem("ON", "Remote error | Retrying")
+        nextGolemScan = now + 2
+        return false
+    end
+
+    showGolem("ATTACKING", string.format("%s | %g HP | %.1f studs", target.Name, hp, (part.Position - root.Position).Magnitude))
+    if not running then
+        status.Text = string.format("Golem | %.0f HP", hp)
+    end
+    nextGolemScan = now + 0.15
+    return true
+end
+
+-- Dedicated golem worker: this continues whether Auto Miner is running or idle.
+task.spawn(function()
+    while gui and gui.Parent do
+        if golemEnabled then
+            local ok, result = pcall(golemStep, os.clock())
+            if not ok then
+                warn("[Golem Farm]", result)
+                golemEnabled = false
+                finishGolem("Error | OFF")
+            end
+            task.wait(ok and result and 0.05 or 0.2)
+        else
+            task.wait(0.2)
+        end
+    end
+    finishGolem("UI closed")
+end)
 
 local function stopMining()
     running = false
